@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.3
+
+- **An instance on the campus subnet no longer reports "campus unknown" for the
+  whole session.** The campus verdict is taken early in a login, and on a fresh
+  install the terminal address is not known yet — there was nothing to compare
+  the adapter against, so the answer was "unknown, the controller is reachable".
+  The address arrives a moment later with the portal discovery, but the verdict
+  was never taken again, so the instance row (and the panel badge) kept saying
+  the machine was not on the campus network even though the adapter table — which
+  asks the same question on demand — said it was. After the discovery the client
+  now asks once more with the address the portal supplied, and logs when the
+  answer settles: `the terminal address settled the campus question`.
+
 ## 1.0.2
 
 - **A stop request now reaches the daemon when `supervise` is what was asked to

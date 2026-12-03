@@ -806,6 +806,30 @@ impl Worker {
             np.portal_base, np.cdc_server, np.wlan_user_ip, np.wlan_ac_ip
         ));
 
+        // The verdict above was taken before the discovery, when the machine may
+        // still have had no terminal address to compare the adapter against: with
+        // nothing to compare, the campus stays "unknown" even when the adapter is
+        // on it, and the instance row kept that answer for the whole session. The
+        // portal just told us the address, so ask once more.
+        if !cfg.wlanuserip.is_empty() {
+            let (settled, _) = portal::campus_verdict_with_redirect(
+                &ni,
+                &cfg.wlanuserip,
+                &hosts,
+                &check,
+                Duration::from_millis(1200),
+            );
+            if !verdict.known && settled.known {
+                self.logf(&format!(
+                    "the terminal address settled the campus question: {} is {} the campus subnet",
+                    ni.interface,
+                    if settled.campus { "on" } else { "not on" }
+                ));
+            }
+            let internet = self.probe_internet(false);
+            self.set_campus_verdict(&settled, internet);
+        }
+
         let mut cdc = self.new_client(&cfg, &ni, &np);
         cdc.set_terminal(&ni.ipv4, &ni.mac, &ni.gateway);
         cdc.handshake()
