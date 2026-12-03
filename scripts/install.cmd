@@ -97,8 +97,7 @@ echo Stopping a running esurfing-uplink ...
 rem A graceful stop ends the portal session too; a hard kill leaves the gateway
 rem holding this terminal for about three minutes.
 if exist "%DEST%\esurfing-uplink.exe" "%DEST%\esurfing-uplink.exe" -config "%CFG%" stop >nul 2>&1
-call :settle
-taskkill /f /im esurfing-uplink.exe >nul 2>&1
+call :wait_daemon
 call :settle
 if not exist "%DEST%" mkdir "%DEST%" >nul 2>&1
 set "TRY=0"
@@ -221,6 +220,25 @@ echo   uninstall: uninstall.cmd
 echo.
 if not defined IS_ADMIN echo NOTE: installed for this user only. Run install.cmd again as administrator to start at boot before sign-in.
 goto :done
+
+:wait_daemon
+rem %1 = image to watch (default esurfing-uplink.exe). The daemon answers a
+rem stop before its sessions are ended, so give it twenty seconds: a kill in
+rem the middle of a term leaves the terminal bound to the gateway for about
+rem three minutes.
+set "IMG=%~1"
+if not defined IMG set "IMG=esurfing-uplink.exe"
+set "W=0"
+:wait_daemon_loop
+tasklist /fi "imagename eq %IMG%" 2>nul | find /i "%IMG%" >nul
+if errorlevel 1 goto :eof
+set /a W+=1
+if %W% GEQ 20 goto wait_daemon_kill
+ping -n 2 127.0.0.1 >nul
+goto wait_daemon_loop
+:wait_daemon_kill
+taskkill /f /im "%IMG%" >nul 2>&1
+goto :eof
 
 :usage
 echo usage: install.cmd [/system] [/quiet] [/no-start]

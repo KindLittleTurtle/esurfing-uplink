@@ -457,9 +457,9 @@ impl Worker {
     }
 
     pub fn terminate_for_shutdown(&self) -> Result<bool> {
-        let (cdc, ticket) = {
+        let (cdc, ticket, keep_stop) = {
             let g = self.inner.lock().unwrap();
-            (g.cdc.clone(), g.ticket.clone())
+            (g.cdc.clone(), g.ticket.clone(), g.keep_stop.clone())
         };
         if ticket.is_empty() {
             return Err(Error::Msg(ERR_NO_OWN_SESSION.to_string()));
@@ -467,8 +467,31 @@ impl Worker {
         let Some(cdc) = cdc else {
             return Err(Error::Msg(ERR_NO_OWN_SESSION.to_string()));
         };
-        cdc.lock().map(|mut c| c.term(&ticket)).unwrap_or(Ok(()))?;
-        Ok(true)
+        // The keepalive thread holds the client for as long as it beats, so ask
+        // it to leave first: a term that only gets the lock after the eight
+        // second shutdown budget is the same as no term at all, and the gateway
+        // then keeps this terminal for another three minutes.
+        if let Some(flag) = keep_stop {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match cdc.try_lock() {
+                Ok(mut c) => return c.term(&ticket).map(|_| true),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    return p.into_inner().term(&ticket).map(|_| true)
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Msg(
+                            "the keepalive still holds the client; the session outlives this exit"
+                                .to_string(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
     }
 
     // ---- probing ---------------------------------------------------------
@@ -1183,6 +1206,61 @@ mod tests {
             "the account must stay masked"
         );
         assert!(already_online_verdict(true, "13800000000").1.is_none());
+    }
+
+    #[test]
+    fn a_worker_without_a_ticket_cannot_end_a_session() {
+        let w = worker_without_a_session();
+        let err = w.terminate_for_shutdown().unwrap_err();
+        assert!(
+            w.is_no_own_session(&err),
+            "a worker that never logged in has no ticket to end, got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_worker_with_a_ticket_does_ask_the_gateway_to_end_it() {
+        let w = worker_without_a_session();
+        {
+            let mut g = w.inner.lock().unwrap();
+            g.ticket = "mockticket".to_string();
+            g.cdc = Some(Arc::new(Mutex::new(CdcClient::new(
+                "127.0.0.1:1",
+                "",
+                "",
+                "",
+                "",
+                "TEST-CLIENT",
+            ))));
+        }
+        let err = w.terminate_for_shutdown().unwrap_err();
+        // It must have tried: the client is unreachable, which is a different
+        // failure from "this worker holds no session of its own".
+        assert!(
+            !w.is_no_own_session(&err),
+            "the term must be attempted, not skipped: {err}"
+        );
+    }
+
+    fn worker_without_a_session() -> Arc<Worker> {
+        let mut cfg = Config::new_at(std::env::temp_dir().join("eu-shutdown-state.json"));
+        cfg.username = "13800000000".to_string();
+        cfg.interface = "TEST".to_string();
+        let in_ = Instance {
+            id: "w1".to_string(),
+            name: "W1".to_string(),
+            enabled: true,
+            config: cfg,
+        };
+        let mgr = Manager::new(
+            std::env::temp_dir()
+                .join("eu-shutdown-manager.json")
+                .to_string_lossy()
+                .to_string(),
+            esurfing_uplink_core::noop_logger(),
+        )
+        .expect("a manager over a missing state file");
+        Worker::new(Arc::new(mgr), in_)
     }
 
     #[test]

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.1
+
+- **`stop`, and every installer that calls it, now wait for the daemon to
+  finish.** The panel acknowledges a stop before the sessions are ended, and
+  ending one is a round trip to the gateway, so the old `stop` returned at once
+  and `uninstall.cmd` / `upgrade.cmd` / `install.cmd` killed the process a
+  second or two later — in the middle of the `term`, which left the gateway
+  holding the terminal for about three minutes and made it look as if the
+  uninstaller never ended the session. `stop` now blocks until the panel stops
+  answering, and the scripts give the daemon twenty seconds before they fall
+  back to a kill. `uninstall-linux.sh` waits the same way before `SIGKILL`.
+- **The uninstaller now ends the sessions of the previous name too.** It used
+  to kill `gzusnet.exe` outright without asking it to log out, so a machine that
+  only had the old build kept its session bound after the uninstall.
+
 ## 1.0.0
 
 First release: the same client the campus has been running, under a name that is

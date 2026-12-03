@@ -87,7 +87,14 @@ fi
 if pgrep -x esurfing-uplink >/dev/null 2>&1; then
 	say "stopping leftover esurfing-uplink processes"
 	pkill -x esurfing-uplink || true
-	sleep 1
+	# Give the daemon time to end its portal sessions: it answers a signal
+	# before the terms are done, and a SIGKILL in the middle of one leaves the
+	# terminal bound to the gateway for about three minutes.
+	i=0
+	while pgrep -x esurfing-uplink >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
 	pgrep -x esurfing-uplink >/dev/null 2>&1 && { pkill -9 -x esurfing-uplink || true; }
 fi
 

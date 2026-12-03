@@ -93,7 +93,8 @@ echo Stopping esurfing-uplink ...
 rem Ask it to stop first: a graceful exit ends the portal session, while a kill
 rem leaves the gateway holding this terminal for about three minutes.
 if exist "%DEST%\esurfing-uplink.exe" "%DEST%\esurfing-uplink.exe" -config "%CFG%" stop >nul 2>&1
-call :settle
+call :wait_daemon
+rem Only touch the task once the daemon is gone: ending a task is a hard kill.
 schtasks /query /tn esurfing-uplink >nul 2>&1
 if not errorlevel 1 schtasks /end /tn esurfing-uplink >nul 2>&1
 taskkill /f /im esurfing-uplink.exe >nul 2>&1
@@ -170,6 +171,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Start-Process -File
 set "RC=%ERRORLEVEL%"
 del /f /q "!HELPER!" >nul 2>&1
 exit /b %RC%
+
+:wait_daemon
+rem %1 = image to watch (default esurfing-uplink.exe). The daemon answers a
+rem stop before its sessions are ended, so give it twenty seconds: a kill in
+rem the middle of a term leaves the terminal bound to the gateway for about
+rem three minutes.
+set "IMG=%~1"
+if not defined IMG set "IMG=esurfing-uplink.exe"
+set "W=0"
+:wait_daemon_loop
+tasklist /fi "imagename eq %IMG%" 2>nul | find /i "%IMG%" >nul
+if errorlevel 1 goto :eof
+set /a W+=1
+if %W% GEQ 20 goto wait_daemon_kill
+ping -n 2 127.0.0.1 >nul
+goto wait_daemon_loop
+:wait_daemon_kill
+taskkill /f /im "%IMG%" >nul 2>&1
+goto :eof
 
 :settle
 ping -n 3 127.0.0.1 >nul

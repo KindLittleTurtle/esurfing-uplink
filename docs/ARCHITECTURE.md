@@ -143,6 +143,12 @@ the shape of the implementation.
 - `term` only works with the ticket of the session that created it, from the client id
   that created it. Consequently tickets are never written to disk: a hard kill means
   nobody can end the session, and the gateway's own timeout is the only cleanup.
+- A graceful exit is different: `stop`, the panel's shutdown and Ctrl-C/SIGTERM all
+  lead to `Manager::shutdown`, which ends every session this process still holds
+  (eight seconds for all of them) and only then lets the workers stop. The keepalive
+  thread holds the client for its whole life, so the term asks it to leave first and
+  takes the client with a bounded try — otherwise the term would lose that lock race
+  and the gateway would keep the terminal for another three minutes.
 - The user agent is pinned to `CCTP/WinSVR5/1068`, and `last_sub_error()` keeps the
   numeric `Sub-Error` the portal returned so the log can show it (see
   `docs/REVERSE-ENGINEERING.md` §12.8 for the meanings).

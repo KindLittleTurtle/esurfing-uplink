@@ -132,15 +132,19 @@ if defined DRY (
   rem instead of lingering for three minutes. DIR1 and CFGDIR are defined above;
   rem the config path is CFGDIR + config.json (CFGDIR keeps its trailing backslash).
   if exist "%DIR1%\esurfing-uplink.exe" "%DIR1%\esurfing-uplink.exe" -config "%CFGDIR%config.json" stop >nul 2>&1
-  ping -n 3 127.0.0.1 >nul
-  taskkill /f /im esurfing-uplink.exe >nul 2>&1
-  ping -n 2 127.0.0.1 >nul
+  call :wait_daemon
 )
 
 echo Retiring leftovers of the previous name ...
 if defined DRY (
   echo   would remove the task "!LEGACY_TASK!" and its startup shortcuts, if present
 ) else (
+  rem The previous name held sessions too; ask it to end them before it dies.
+  set "LEGACY_EXE="
+  if exist "%ProgramFiles%\gzusnet\gzusnet.exe" set "LEGACY_EXE=%ProgramFiles%\gzusnet\gzusnet.exe"
+  if not defined LEGACY_EXE if exist "%LOCALAPPDATA%\gzusnet\gzusnet.exe" set "LEGACY_EXE=%LOCALAPPDATA%\gzusnet\gzusnet.exe"
+  if defined LEGACY_EXE if exist "%ProgramData%\gzusnet\config.json" "%LEGACY_EXE%" -config "%ProgramData%\gzusnet\config.json" stop >nul 2>&1
+  call :wait_daemon "!LEGACY_TASK!.exe"
   call :delete_task "!LEGACY_TASK!"
   del /f /q "%STARTUP%\!LEGACY_TASK!.lnk" >nul 2>&1
   del /f /q "%STARTUP_ALL%\!LEGACY_TASK!.lnk" >nul 2>&1
@@ -182,9 +186,29 @@ if defined DRY (
 
 echo.
 echo Done.
-echo The client does not send a logout, so the gateway session expires about three
-echo minutes after the daemon stops. That is expected.
+echo A daemon that was asked to stop ends its portal sessions before it exits.
+echo If one had to be killed, the gateway frees its terminal about three
+echo minutes later.
 goto :done
+
+:wait_daemon
+rem %1 = image to watch (default esurfing-uplink.exe). The daemon answers a
+rem stop before its sessions are ended, so give it twenty seconds: a kill in
+rem the middle of a term leaves the terminal bound to the gateway for about
+rem three minutes.
+set "IMG=%~1"
+if not defined IMG set "IMG=esurfing-uplink.exe"
+set "W=0"
+:wait_daemon_loop
+tasklist /fi "imagename eq %IMG%" 2>nul | find /i "%IMG%" >nul
+if errorlevel 1 goto :eof
+set /a W+=1
+if %W% GEQ 20 goto wait_daemon_kill
+ping -n 2 127.0.0.1 >nul
+goto wait_daemon_loop
+:wait_daemon_kill
+taskkill /f /im "%IMG%" >nul 2>&1
+goto :eof
 
 :remove_dir
 if not exist "%~1" goto :eof

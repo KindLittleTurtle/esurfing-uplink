@@ -7,7 +7,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use esurfing_uplink_core::cfg::{self, Config};
 use esurfing_uplink_core::logfile::{RotatingFile, DEFAULT_MAX_LOG_BYTES};
@@ -652,6 +652,26 @@ pub fn panel_ping(path: &str) -> Option<Value> {
     read_json(resp)
 }
 
+/// Waits until the daemon stops answering the panel, or the timeout passes.
+/// Returns true when it went away.
+///
+/// The panel acknowledges a stop before it is done: ending a session is a round
+/// trip to the gateway, and the manager gives all of them eight seconds. A
+/// caller that kills the process next (the installers used to) cut that short
+/// and left the terminal bound to the gateway for about three minutes.
+pub fn wait_for_daemon_exit(path: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if panel_ping(path).is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 pub fn panel_api(path: &str, suffix: &str) -> Option<Value> {
     let cl = Panel::new(Duration::from_secs(4));
     let url = format!(
@@ -842,3 +862,71 @@ fn install_platform_handler() {
 
 #[cfg(not(any(windows, unix)))]
 fn install_platform_handler() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    /// Answers every `/api/ping` with an empty document until the flag drops.
+    fn panel_server() -> (u16, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&alive);
+        std::thread::spawn(move || {
+            while flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        // Windows hands accepted sockets the listener's
+                        // non-blocking flag, so read the request in blocking mode.
+                        let _ = s.set_nonblocking(false);
+                        let mut r = BufReader::new(s.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = r.read_line(&mut line);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                              Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                        let _ = s.flush();
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        (port, alive)
+    }
+
+    #[test]
+    fn the_stop_is_not_done_until_the_daemon_is_gone() {
+        let (port, alive) = panel_server();
+        let dir = std::env::temp_dir().join(format!("eu-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.json");
+        std::fs::write(
+            &state,
+            format!(r#"{{"ui_addr":"127.0.0.1:{port}","instances":[]}}"#),
+        )
+        .unwrap();
+        let path = state.to_string_lossy().to_string();
+
+        assert!(
+            !wait_for_daemon_exit(&path, Duration::from_millis(400)),
+            "a panel that still answers means the daemon is still ending its sessions"
+        );
+
+        alive.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < deadline, "the test server did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wait_for_daemon_exit(&path, Duration::from_secs(2)),
+            "a silent panel means the daemon is gone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
