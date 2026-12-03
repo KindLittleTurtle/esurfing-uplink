@@ -149,6 +149,12 @@ the shape of the implementation.
   thread holds the client for its whole life, so the term asks it to leave first and
   takes the client with a bounded try — otherwise the term would lose that lock race
   and the gateway would keep the terminal for another three minutes.
+- `supervise` is usually what the service manager signals: launchd on macOS, the
+  Windows scheduled task, and `daemon(8)` on FreeBSD all wrap it. It installs the same
+  signal handler as the daemon, and on a stop request it posts `/api/shutdown` to the
+  daemon it started, waits up to twenty-five seconds for the daemon to end its sessions
+  and exit, and only then kills it. A daemon that dies on its own is restarted with the
+  same backoff as before, so a crash and an operator's "stop" stay distinguishable.
 - The user agent is pinned to `CCTP/WinSVR5/1068`, and `last_sub_error()` keeps the
   numeric `Sub-Error` the portal returned so the log can show it (see
   `docs/REVERSE-ENGINEERING.md` §12.8 for the meanings).

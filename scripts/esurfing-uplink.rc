@@ -18,6 +18,23 @@ rcvar="esurfing-uplink_enable"
 command="/usr/sbin/daemon"
 command_args="-f -P /var/run/${name}.pid -o /var/log/${name}.log /usr/local/bin/esurfing-uplink -config /usr/local/etc/esurfing-uplink/config.json daemon"
 
+# The client knows how to end its portal sessions; a bare signal would leave the
+# gateway holding this terminal for about three minutes. Ask it first, then fall
+# back to the normal termination if it is still there.
+stop_cmd="esurfing_uplink_stop"
+
+esurfing_uplink_stop()
+{
+	pidfile="/var/run/${name}.pid"
+	/usr/local/bin/esurfing-uplink -config /usr/local/etc/esurfing-uplink/config.json stop >/dev/null 2>&1
+	if [ -f "${pidfile}" ]; then
+		pid=$(cat "${pidfile}" 2>/dev/null)
+		if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+			kill -TERM "${pid}"
+		fi
+	fi
+}
+
 load_rc_config $name
 : ${esurfing-uplink_enable:="NO"}
 

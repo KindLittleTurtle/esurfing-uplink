@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.2
+
+- **A stop request now reaches the daemon when `supervise` is what was asked to
+  stop.** macOS runs `supervise` under launchd, FreeBSD wraps it through
+  `daemon(8)`, and the Windows scheduled task starts it the same way. A signal
+  used to end the supervisor and leave the daemon behind — either orphaned or
+  killed outright — so no `term` was sent and the gateway kept the terminal for
+  about three minutes. The supervisor now watches the daemon, asks it to shut
+  down through the control panel when a signal arrives, waits up to 25 seconds
+  for it to end its sessions, and only then kills it. A daemon that crashes is
+  still restarted with the same backoff as before.
+- **The FreeBSD rc script stops through the client.** `service esurfing-uplink
+  stop` calls `esurfing-uplink stop` first (which now waits) and falls back to
+  `SIGTERM` only if the process is still there.
+
 ## 1.0.1
 
 - **`stop`, and every installer that calls it, now wait for the daemon to

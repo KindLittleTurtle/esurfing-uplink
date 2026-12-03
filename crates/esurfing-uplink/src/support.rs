@@ -819,6 +819,18 @@ static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 /// Ctrl-C / SIGTERM end the daemon the same way the panel's shutdown button does:
 /// the flag is set in the handler (async-signal safe) and a watcher thread does the
 /// real work, because stopping workers touches locks and sockets.
+/// Installs the platform handler on its own. The supervisor needs only the flag:
+/// launchd, rc and the Windows task stop the job through it, and it must ask the
+/// daemon to leave instead of dying and orphaning one.
+pub fn install_stop_handler() {
+    install_platform_handler();
+}
+
+/// True once Ctrl-C, SIGTERM or the console handler has asked this process to stop.
+pub fn stop_requested() -> bool {
+    STOP_SIGNAL.load(Ordering::SeqCst)
+}
+
 pub fn install_signal_handler(mgr: Arc<crate::manager::Manager>) {
     install_platform_handler();
     std::thread::spawn(move || loop {

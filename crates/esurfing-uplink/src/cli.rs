@@ -20,7 +20,7 @@ use crate::manager::{display_iface, Manager};
 use crate::support;
 use crate::ui;
 
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 /// The Rust counterpart of Go's `-X main.buildStamp=<date>`: scripts/build-rust.sh
 /// exports `ESURFING_UPLINK_BUILD_STAMP` and cargo re-runs this crate when it changes, so
 /// a released binary prints `esurfing-uplink <ver> (<stamp>)` while a plain `cargo build`
@@ -327,6 +327,9 @@ fn run_supervise(cfg_path: &str) -> Result<()> {
     let logg = support::logger_for(&path);
     let exe = std::env::current_exe()?;
     let mut delay = Duration::from_secs(1);
+    // launchd, rc and the Windows task stop the job through this process, so a
+    // signal here has to reach the daemon as a request, not as a corpse.
+    support::install_stop_handler();
     loop {
         let started = Instant::now();
         let mut cmd = Command::new(&exe);
@@ -334,16 +337,48 @@ fn run_supervise(cfg_path: &str) -> Result<()> {
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         match cmd.spawn() {
             Err(e) => logg(&format!("supervise: cannot start the daemon: {e}")),
-            Ok(mut child) => match child.wait() {
-                Ok(status) if status.success() => return Ok(()),
-                _ => {
-                    logg("supervise: the daemon died without ending its session; the gateway will time it out");
-                    logg(&format!(
-                        "supervise: restarting in {}",
-                        duration_string(delay)
-                    ));
+            Ok(mut child) => {
+                let mut asked = false;
+                let mut killed = false;
+                let mut deadline: Option<Instant> = None;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if status.success() || asked {
+                                return Ok(());
+                            }
+                            logg("supervise: the daemon died without ending its session; the gateway will time it out");
+                            logg(&format!(
+                                "supervise: restarting in {}",
+                                duration_string(delay)
+                            ));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            logg(&format!("supervise: cannot watch the daemon: {e}"));
+                            logg(&format!(
+                                "supervise: restarting in {}",
+                                duration_string(delay)
+                            ));
+                            break;
+                        }
+                    }
+                    if !asked && support::stop_requested() {
+                        asked = true;
+                        logg("supervise: asked to stop; letting the daemon end its sessions");
+                        let _ = support::panel_post(&path, "/api/shutdown", None);
+                        deadline = Some(Instant::now() + Duration::from_secs(25));
+                    } else if let Some(at) = deadline {
+                        if !killed && Instant::now() >= at {
+                            logg("supervise: the daemon did not stop in time; killing it");
+                            let _ = child.kill();
+                            killed = true;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-            },
+            }
         }
         if started.elapsed() > Duration::from_secs(5 * 60) {
             delay = Duration::from_secs(1);
@@ -359,7 +394,6 @@ fn run_supervise(cfg_path: &str) -> Result<()> {
     }
 }
 
-/// Go `time.Duration.String()` for whole seconds: "20s", "1m30s", "1h0m0s".
 fn duration_string(d: Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 {
