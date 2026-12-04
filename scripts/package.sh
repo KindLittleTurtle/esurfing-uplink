@@ -271,9 +271,15 @@ package_target() {
 		cp scripts/install.cmd scripts/upgrade.cmd scripts/uninstall.cmd "$stage/"
 		cp scripts/esurfing-uplink-launch.vbs scripts/_shortcut.vbs "$stage/"
 		;;
-	linux) cp scripts/install-linux.sh scripts/uninstall-linux.sh "$stage/" ;;
-	darwin) cp scripts/esurfing-uplink.plist "$stage/" ;;
-	freebsd) cp scripts/esurfing-uplink.rc "$stage/" ;;
+	linux) cp scripts/install-linux.sh scripts/upgrade-linux.sh scripts/uninstall-linux.sh "$stage/" ;;
+	darwin)
+		cp scripts/install-macos.sh scripts/upgrade-macos.sh scripts/uninstall-macos.sh "$stage/"
+		cp scripts/esurfing-uplink.plist "$stage/"
+		;;
+	freebsd)
+		cp scripts/install-freebsd.sh scripts/upgrade-freebsd.sh scripts/uninstall-freebsd.sh "$stage/"
+		cp scripts/esurfing-uplink.rc "$stage/"
+		;;
 	esac
 
 	archive="$OUT/$name.$format"

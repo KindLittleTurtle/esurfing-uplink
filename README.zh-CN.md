@@ -41,7 +41,9 @@ Linux（发布包 tar.gz）：
 sudo sh ./install-linux.sh
 ```
 
-macOS 与 FreeBSD：把二进制放到合适位置，再用发布包里的 `*.plist` / `*.rc` 样例。
+macOS 与 FreeBSD：`sudo sh ./install-macos.sh` 或 `sudo sh ./install-freebsd.sh`，
+它们会放好二进制、建立配置并启动服务（`launchd` / `daemon(8)`）。想手工装也可以，
+发布包里的 `*.plist` / `*.rc` 样例仍然保留。
 
 ## 首次运行
 
@@ -148,7 +150,10 @@ Windows 上密码用 DPAPI（机器级）加密后以 base64 存进状态文件�
 
 ## 卸载
 
-Windows 用 `uninstall.cmd`（加 `/purge` 连状态一起删），Linux 用 `uninstall-linux.sh`。
+Windows 用 `uninstall.cmd`（加 `/purge` 连状态一起删），Linux 用 `uninstall-linux.sh`，
+macOS / FreeBSD 用 `uninstall-macos.sh` / `uninstall-freebsd.sh`。每个平台都有对应的
+`upgrade` 脚本（`upgrade.cmd`、`upgrade-linux.sh`、`upgrade-macos.sh`、
+`upgrade-freebsd.sh`）：它会先停服务、把旧二进制留成 `.old`、替换后重启。
 
 ## 参与贡献
 

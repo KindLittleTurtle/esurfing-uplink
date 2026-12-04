@@ -20,7 +20,7 @@ use crate::manager::{display_iface, Manager};
 use crate::support;
 use crate::ui;
 
-pub const VERSION: &str = "1.0.4";
+pub const VERSION: &str = "1.0.5";
 /// The Rust counterpart of Go's `-X main.buildStamp=<date>`: scripts/build-rust.sh
 /// exports `ESURFING_UPLINK_BUILD_STAMP` and cargo re-runs this crate when it changes, so
 /// a released binary prints `esurfing-uplink <ver> (<stamp>)` while a plain `cargo build`

@@ -46,8 +46,10 @@ Linux, from the release tarball:
 sudo sh ./install-linux.sh
 ```
 
-macOS and FreeBSD: copy the binary into place, then use the `*.plist` or
-`*.rc` sample from the release.
+macOS and FreeBSD: `sudo sh ./install-macos.sh` or
+`sudo sh ./install-freebsd.sh`. Both place the binary, create the
+configuration and start the service (`launchd` / `daemon(8)`). If you prefer to
+do it by hand, the `*.plist` / `*.rc` sample from the release.
 
 ## First run
 
@@ -166,7 +168,11 @@ install.
 ## Uninstalling
 
 `uninstall.cmd` on Windows (with `/purge` to drop the state as well),
-`uninstall-linux.sh` on Linux.
+`uninstall-linux.sh` on Linux, `uninstall-macos.sh` and
+`uninstall-freebsd.sh` on the others. Every platform now also has an
+`upgrade` script (`upgrade.cmd`, `upgrade-linux.sh`, `upgrade-macos.sh`,
+`upgrade-freebsd.sh`), which stops the service, keeps the previous binary as
+`.old`, replaces it and starts it again.
 
 ## Contributing
 
