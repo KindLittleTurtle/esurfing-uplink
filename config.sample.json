@@ -1,0 +1,31 @@
+{
+  "ui_addr": "0.0.0.0:8765",
+  "check_interval_sec": 20,
+  "log_path": "",
+  "panel_user": "admin",
+  "panel_password": "",
+  "panel_password_protected": "",
+  "instances": [
+    {
+      "id": "wan1",
+      "name": "Campus uplink 1",
+      "enabled": true,
+      "username": "13800000000",
+      "password": "",
+      "password_protected": "",
+      "interface": "Ethernet 3",
+      "interface_mac": "c8:a3:62:50:d8:40",
+      "wlanuserip": "",
+      "wlanacip": "",
+      "portal_url": "",
+      "cdc_server": "",
+      "check_net_url": "",
+      "school_id": "",
+      "domain": "",
+      "area": "",
+      "keepalive_sec": 60,
+      "probe_interval_sec": 10,
+      "probe_urls": []
+    }
+  ]
+}

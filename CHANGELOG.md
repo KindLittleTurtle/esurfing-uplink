@@ -1,0 +1,35 @@
+# Changelog
+
+## 1.0.0
+
+First release: the same client the campus has been running, under a name that is
+not tied to one campus, with nothing school specific left in the binary.
+
+- **The portal now says which school it serves.** The headers of the redirect it
+  answers with carry `schoolid`, `domain` and `area`, and the client reads them,
+  falls back to asking the portal page the redirect points at, stores them on the
+  first successful login and sends `CDC-SchoolId` from then on. The access
+  controller's name is taken from the redirect too instead of being hardcoded.
+  A machine that has never been configured needs only an adapter and an account.
+- **A refused login says why.** The portal states the reason in the `Sub-Error`
+  header, which this client now reads: 13012000 is a wrong account or password,
+  13016000 an account that does not exist, 13014000 too many terminals, and the
+  rest of the table is in `docs/REVERSE-ENGINEERING.md`. Rejections wait thirty
+  minutes; the retryable ones follow the normal interval.
+- **A terminal the gateway still binds to another account is no longer reported
+  as healthy.** The panel names the account that holds it, and the reason the
+  client cannot decide the password by itself.
+- **The panel keeps a long failure reason inside the header** instead of pushing
+  the row off the screen; the badge shortens it and the full text stays in the
+  tooltip, the error card and the log.
+- **Smaller and steadier.** The panel is compressed at build time (114 867 to
+  30 765 bytes), `chrono` and `regex` are gone, and the release profile is
+  `opt-level = "z"`. The Windows binary is 2.1 MB, idle resident memory 8.2 MB
+  and private commit 1.7 MB in the measurement recorded in `docs/VERIFY.md`.
+  UPX was measured and is off by default: it halves the file but raises resident
+  memory by 1.4 MB and private commit by 2 MB, and macOS refuses signed-packed
+  binaries.
+- **Ten platforms**, cross-linked with `cargo zigbuild`: windows amd64/386/arm64,
+  linux amd64/arm64/arm/386, darwin amd64/arm64, freebsd amd64.
+- **Fixed:** `.gitignore` no longer hides the binary crate, so a source tarball of
+  a tag contains everything it takes to rebuild it.

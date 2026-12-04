@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/esurfing-uplink-core", "crates/esurfing-uplink"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# TLS is pure Rust (rustls), with the roots compiled in: that is what lets the
+# same source link on Windows, Linux, macOS and FreeBSD without a system
+# OpenSSL or SChannel. The portal itself is plain HTTP; TLS only matters for a
+# redirect or a probe URL the user points at https.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+md-5 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+# the control panel: a threaded HTTP/1.1 server on std, no async runtime
+tiny_http = "0.12"
+esurfing-uplink-core = { path = "crates/esurfing-uplink-core" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

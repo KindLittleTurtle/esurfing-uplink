@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# FreeBSD rc.d script. Install with:
+#   cp esurfing-uplink.rc /usr/local/etc/rc.d/esurfing-uplink && chmod +x /usr/local/etc/rc.d/esurfing-uplink
+#   sysrc esurfing-uplink_enable=YES
+#   service esurfing-uplink start
+#
+# The daemon is wrapped by daemon(8) so a pidfile exists and the log is captured.
+
+# PROVIDE: esurfing-uplink
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="esurfing-uplink"
+rcvar="esurfing-uplink_enable"
+command="/usr/sbin/daemon"
+command_args="-f -P /var/run/${name}.pid -o /var/log/${name}.log /usr/local/bin/esurfing-uplink -config /usr/local/etc/esurfing-uplink/config.json daemon"
+
+load_rc_config $name
+: ${esurfing-uplink_enable:="NO"}
+
+run_rc_command "$1"

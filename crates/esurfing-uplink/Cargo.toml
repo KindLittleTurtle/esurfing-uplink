@@ -1,0 +1,22 @@
+[package]
+name = "esurfing-uplink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A client for China Telecom campus portals"
+
+[[bin]]
+name = "esurfing-uplink"
+path = "src/main.rs"
+
+[dependencies]
+esurfing-uplink-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+base64.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+tiny_http.workspace = true

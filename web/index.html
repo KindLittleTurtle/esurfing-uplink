@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>esurfing-uplink · 控制面板</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body data-screen="gate">
+<a class="skip-link" href="#main">跳到主内容</a>
+
+<div class="app">
+  <!-- 顶部细状态栏：产品名 · 全局在线状态 · 聚合速率 · 版本 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">esurfing-uplink</span>
+    </div>
+
+    <div class="topbar-stat" id="global-status">
+      <span class="dot dot--idle" id="global-dot" aria-hidden="true"></span>
+      <span id="global-text">正在连接…</span>
+    </div>
+
+    <div class="topbar-stat topbar-net">
+      <span class="net-kv" title="所有实例合计下载速率">
+        <span class="net-arrow" aria-hidden="true">↓</span>
+        <span id="total-rx">—</span>
+      </span>
+      <span class="net-kv" title="所有实例合计上传速率">
+        <span class="net-arrow" aria-hidden="true">↑</span>
+        <span id="total-tx">—</span>
+      </span>
+    </div>
+
+    <div class="topbar-right">
+      <span class="chip chip--warn" id="conn-chip" hidden>连接中断</span>
+      <span class="chip chip--mono" id="version-chip">v—</span>
+      <button type="button" class="btn btn--quiet" id="btn-logout" title="退出登录">退出</button>
+    </div>
+  </header>
+
+  <div class="topbar-alert" id="global-error" role="status" hidden></div>
+
+  <div class="body">
+    <!-- 左侧固定宽度侧栏：实例列表 -->
+    <aside class="sidebar" aria-label="实例列表">
+      <div class="sidebar-head">
+        <h2 class="sidebar-title">实例<span class="sidebar-count" id="instance-count">0</span></h2>
+        <button type="button" class="icon-btn" id="btn-new" aria-label="新建实例" title="新建实例">+</button>
+      </div>
+      <ul class="inst-list" id="inst-list" role="list"></ul>
+      <p class="sidebar-empty" id="sidebar-empty" hidden>还没有实例</p>
+      <div class="sidebar-foot" id="sidebar-foot"></div>
+    </aside>
+
+    <!-- 右侧主区：当前实例详情 / 空状态 / 加载态 -->
+    <main class="main" id="main" tabindex="-1"></main>
+  </div>
+</div>
+
+<!-- 登录门：会话校验通过前只显示这一屏，面板本身不渲染 -->
+<div class="gate" id="gate">
+  <main class="gate-card" id="gate-card" tabindex="-1" aria-label="控制面板登录">
+    <div class="gate-head">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="gate-title">esurfing-uplink</span>
+    </div>
+    <p class="gate-sub">校园网客户端控制面板</p>
+
+    <!-- 正在检查会话 -->
+    <div class="gate-pane gate-boot" id="gate-boot">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="gate-text">正在检查登录状态…</p>
+    </div>
+
+    <!-- 登录 -->
+    <form class="gate-pane" id="gate-login" novalidate hidden>
+      <div class="gate-alert" id="login-alert" role="alert" hidden></div>
+      <label class="field">
+        <span class="field-label">用户名</span>
+        <input class="input" id="login-user" type="text" value="admin" autocomplete="username" spellcheck="false" autocapitalize="off">
+      </label>
+      <label class="field">
+        <span class="field-label">密码</span>
+        <input class="input" id="login-password" type="password" autocomplete="current-password">
+        <span class="field-error" id="login-error" hidden></span>
+      </label>
+      <button type="submit" class="btn btn--primary gate-submit" id="login-submit">登录</button>
+      <button type="button" class="btn btn--quiet gate-retry" id="gate-retry" hidden>重新连接服务端</button>
+    </form>
+
+    <!-- 首次设置 -->
+    <form class="gate-pane" id="gate-setup" novalidate hidden>
+      <p class="gate-text">这块面板还没有密码。设置一个，之后用它登录；密码只保存在本机。</p>
+      <div class="gate-alert" id="setup-alert" role="alert" hidden></div>
+      <label class="field">
+        <span class="field-label">用户名</span>
+        <input class="input" id="setup-user" type="text" value="admin" autocomplete="username" spellcheck="false" autocapitalize="off">
+        <span class="field-hint">默认 admin，可以改。</span>
+      </label>
+      <label class="field">
+        <span class="field-label">密码</span>
+        <input class="input" id="setup-password" type="password" autocomplete="new-password">
+        <span class="field-hint">至少 6 位。</span>
+        <span class="field-error" id="setup-error" hidden></span>
+      </label>
+      <label class="field">
+        <span class="field-label">确认密码</span>
+        <input class="input" id="setup-confirm" type="password" autocomplete="new-password">
+        <span class="field-error" id="setup-confirm-error" hidden></span>
+      </label>
+      <button type="submit" class="btn btn--primary gate-submit" id="setup-submit">创建并进入</button>
+    </form>
+
+    <!-- 还没有密码，但当前不是本机访问 -->
+    <div class="gate-pane" id="gate-blocked" hidden>
+      <p class="gate-text">这块面板还没有设置密码。为了安全，面板密码只能在这台机器本机上创建，不能从网络上来设。</p>
+      <p class="gate-code" id="blocked-url">http://127.0.0.1:&lt;端口&gt;/</p>
+      <p class="gate-hint">在上面这个地址打开控制面板、设好密码之后，再回到当前地址登录。</p>
+    </div>
+  </main>
+</div>
+
+<!-- 下拉菜单层、模态层、轻提示 -->
+<div class="menu-layer" id="menu-layer" hidden></div>
+<div class="modal-layer" id="modal-layer" hidden></div>
+<div class="toast-layer" id="toast-layer" role="status" aria-live="polite"></div>
+</body>
+</html>

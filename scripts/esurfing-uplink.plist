@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd job for macOS: keeps esurfing-uplink running after login and restarts it.
+  Install with:
+    sudo cp esurfing-uplink.plist /Library/LaunchDaemons/io.esurfinguplink.daemon.plist
+    sudo launchctl load -w /Library/LaunchDaemons/io.esurfinguplink.daemon.plist
+  Create the config first:
+    sudo /usr/local/bin/esurfing-uplink -config /etc/esurfing-uplink/config.json init
+    sudo /usr/local/bin/esurfing-uplink -config /etc/esurfing-uplink/config.json instance add \
+         --name "WAN 1" --iface <adapter> --account <phone> --password-stdin
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.esurfinguplink.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/esurfing-uplink</string>
+		<string>-config</string>
+		<string>/usr/local/etc/esurfing-uplink/config.json</string>
+		<string>supervise</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/usr/local/var/log/esurfing-uplink.log</string>
+	<key>StandardErrorPath</key>
+	<string>/usr/local/var/log/esurfing-uplink.log</string>
+</dict>
+</plist>

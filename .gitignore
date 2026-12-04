@@ -1,0 +1,51 @@
+# Build output
+/target/
+/bin/
+/esurfing-uplink
+/esurfing-uplink.exe
+/esurfing-uplink.exe.old
+/esurfing-uplink.exe.bak
+*.zip
+
+# Local test artefacts
+*.log
+*.out
+/tmp/
+
+# Per-machine state: never commit credentials or local configuration.
+config.json
+config.local.json
+pipe-test.json
+realtest.json
+
+# Reverse-engineering workspace: keep the scripts and labels, drop the bulk that
+# can be regenerated (disassembly dumps, decrypted modules, feature matrices,
+# captcha samples, fetched third-party copies).
+/re/*.asm
+/re/*.txt
+/re/*.dec.bin
+/re/*.tea1
+/re/*.tea2
+/re/*.bin
+/re/*.npy
+/re/*.png
+/re/*.jpg
+/re/cap/
+/re/http/
+/re/http2/
+/re/js/
+/re/oss/
+/re/dec/
+/re/__pycache__/
+!/re/README.md
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# reverse-engineering scraps that must not be published
+/re/*.exe
+/re/gh*.json
+/re/*_full.html
+__pycache__/
+*.pyc

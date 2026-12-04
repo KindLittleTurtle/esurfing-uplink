@@ -1,0 +1,3 @@
+# The machine installs stable-x86_64-pc-windows-gnu (mingw, no MSVC needed).
+[toolchain]
+channel = "stable"
