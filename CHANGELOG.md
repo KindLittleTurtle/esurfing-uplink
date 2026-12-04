@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4
+
+- **Linux reports the negotiated link speed in the same unit as Windows.** The
+  sampler hands the panel bits per second, and the Windows counters already do;
+  the Linux path read `/sys/class/net/<iface>/speed` (Mbit/s) and divided by
+  eight on the way in, so a 100 Mbit link was printed as `链路 12.5 Mbps`. The
+  conversion is gone and the value now scales straight to bits, with a test
+  pinning 100 → 100 000 000.
+
 ## 1.0.3
 
 - **An instance on the campus subnet no longer reports "campus unknown" for the

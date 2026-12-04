@@ -133,7 +133,8 @@ impl Sampler {
         self.totals
     }
 
-    /// Negotiated link speed in bytes per second (zero when unknown).
+    /// Negotiated link speed in bits per second (zero when unknown), the unit the
+    /// panel prints and the Windows counters already report.
     pub fn link_speed(&self) -> Sample {
         self.link
     }
@@ -285,12 +286,19 @@ mod imp {
     }
 }
 
+/// The `speed` file of a Linux interface is in Mbit/s; the rest of the sampler
+/// works in bits per second.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn link_bits(mbit: u64) -> u64 {
+    mbit.saturating_mul(1_000_000)
+}
+
 // ---------------------------------------------------------------------------
 // Linux: sysfs counters.
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::Counters;
+    use super::{link_bits, Counters};
 
     pub(crate) fn counters_for(iface: &str) -> Option<Counters> {
         let name = if iface.trim().is_empty() {
@@ -301,9 +309,12 @@ mod imp {
         let statistics = format!("/sys/class/net/{name}/statistics");
         let rx = read_u64(&format!("{statistics}/rx_bytes"))?;
         let tx = read_u64(&format!("{statistics}/tx_bytes"))?;
-        // `speed` is in Mbit/s: bits to bytes.
+        // `speed` holds the negotiated rate in Mbit/s; `link_rx` is bits per
+        // second everywhere else (the Windows counters and the panel format), so
+        // scale to bits and leave bytes out of it — dividing here made a 100 Mbit
+        // link read as 12.5 Mbit.
         let link_rx = read_u64(&format!("/sys/class/net/{name}/speed"))
-            .map(|mbit| mbit.saturating_mul(1_000_000) / 8)
+            .map(link_bits)
             .unwrap_or(0);
         Some(Counters {
             rx,
@@ -516,6 +527,16 @@ em0    1500 <Link#1>     00:11:22:33:44:55  4444129     0     3  9995405286  111
         // read Ipkts as Ibytes here.
         let counters = parse_netstat_counters(FREEBSD_FIXTURE, "em0").expect("em0");
         assert_eq!((counters.rx, counters.tx), (9_995_405_286, 1_885_766_356));
+    }
+
+    #[test]
+    fn the_linux_speed_file_is_reported_in_bits() {
+        // sysfs says 100 (Mbit/s) for a 100BASE-T link; the panel prints
+        // "链路 100 Mbps" from bits per second, so this must stay 1e8 and not
+        // 1.25e7 (which is what dividing by eight produced on Linux only).
+        assert_eq!(link_bits(100), 100_000_000);
+        assert_eq!(link_bits(1000), 1_000_000_000);
+        assert_eq!(link_bits(0), 0);
     }
 
     #[test]
