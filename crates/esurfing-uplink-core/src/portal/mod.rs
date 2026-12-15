@@ -5,6 +5,8 @@ pub mod cdc;
 pub mod crypto;
 pub mod discover;
 pub mod keytable;
+mod uplink;
+pub use uplink::Uplink;
 
 pub use campus::{
     bind_probe, campus_hosts, campus_verdict, campus_verdict_with_redirect, describe_campus_error,

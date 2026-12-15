@@ -14,7 +14,7 @@ use esurfing_uplink_core::cfg::Config;
 use esurfing_uplink_core::error::{Error, Result};
 use esurfing_uplink_core::netif;
 use esurfing_uplink_core::netspeed::Sampler;
-use esurfing_uplink_core::portal::{self, CdcClient, NetParams};
+use esurfing_uplink_core::portal::{self, CdcClient, NetParams, Uplink};
 use esurfing_uplink_core::state::Instance;
 
 use crate::manager::{Manager, Signal};
@@ -89,7 +89,7 @@ struct W {
     campus_reach: bool,
     internet: bool,
     internet_at: Option<Instant>,
-    local_ip: String,
+    uplink: Option<Uplink>,
     last_attempt: Option<Instant>,
     logged_in: bool,
     gateway: bool,
@@ -140,7 +140,7 @@ impl Worker {
                 campus_reach: false,
                 internet: false,
                 internet_at: None,
-                local_ip: String::new(),
+                uplink: None,
                 last_attempt: None,
                 logged_in: false,
                 gateway: false,
@@ -261,6 +261,7 @@ impl Worker {
         let mut g = self.inner.lock().unwrap();
         g.gateway = v;
         if v {
+            g.probe_fails = 0;
             g.logged_in = false;
         }
     }
@@ -294,11 +295,22 @@ impl Worker {
             }
             return;
         }
-        let (fails, verdict) = {
+        let (fails, verdict, lost_gateway) = {
             let mut g = self.inner.lock().unwrap();
             g.probe_fails = g.probe_fails.saturating_add(1);
-            (g.probe_fails, probe_verdict(g.probe_fails))
+            // A 102 session has no local keepalive thread to wake us when
+            // the gateway drops it. Recheck by logging in after three misses.
+            let lost_gateway = g.gateway && g.probe_fails >= PROBE_FAIL_LIMIT;
+            if lost_gateway {
+                g.gateway = false;
+                g.last_link_note.clear();
+            }
+            (g.probe_fails, probe_verdict(g.probe_fails), lost_gateway)
         };
+        if lost_gateway {
+            self.logf("the gateway session failed three probes; retrying login on this adapter");
+            return;
+        }
         if fails == 1 {
             self.logf("the reachability probe failed; keeping the session");
         }
@@ -443,7 +455,7 @@ impl Worker {
         } else {
             cfg.wlanuserip.clone()
         };
-        let np = portal::discover_portal_with(
+        let np = Uplink::from(&ni).discover_portal(
             &local_ip,
             &cfg.wlanacip,
             &cfg.portal_url,
@@ -451,7 +463,6 @@ impl Worker {
             &cfg.probe_urls,
         )?;
         let mut cdc = self.new_client(&cfg, &ni, &np);
-        cdc.set_terminal(&ni.ipv4, &ni.mac, &ni.gateway);
         cdc.handshake()?;
         cdc.term("")
     }
@@ -502,9 +513,9 @@ impl Worker {
     }
 
     fn probe_internet(&self, force: bool) -> bool {
-        let (local_ip, urls, last) = {
+        let (uplink, urls, last) = {
             let g = self.inner.lock().unwrap();
-            (g.local_ip.clone(), g.icfg.probe_urls.clone(), g.internet_at)
+            (g.uplink.clone(), g.icfg.probe_urls.clone(), g.internet_at)
         };
         let gap = self.probe_gap();
         if !force {
@@ -514,8 +525,12 @@ impl Worker {
                 }
             }
         }
-        let ok = portal::online_from(&local_ip, &urls);
+        // A missing adapter must not borrow another WAN's connectivity.
+        let ok = uplink.as_ref().is_some_and(|link| link.online(&urls));
         let mut g = self.inner.lock().unwrap();
+        if g.uplink != uplink {
+            return g.internet;
+        }
         g.internet = ok;
         g.internet_at = Some(Instant::now());
         ok
@@ -651,13 +666,7 @@ impl Worker {
             &support::client_id(),
         );
         cdc.hostname = std::env::var("COMPUTERNAME").unwrap_or_default();
-        cdc.ipv4 = if np.wlan_user_ip.is_empty() {
-            ni.ipv4.clone()
-        } else {
-            np.wlan_user_ip.clone()
-        };
-        cdc.mac = ni.mac.clone();
-        cdc.gateway = ni.gateway.clone();
+        cdc.set_adapter(ni);
         cdc.ostag = "Windows".to_string();
         cdc.timeout = Duration::from_secs(20);
         cdc
@@ -704,11 +713,16 @@ impl Worker {
         } else {
             cfg.wlanuserip.clone()
         };
+        let uplink = Uplink::from(&ni);
         self.logf(&format!("campus link up on {} ({})", ni.interface, ni.ipv4));
         self.set_adapter_ok(true);
         {
             let mut g = self.inner.lock().unwrap();
-            g.local_ip = local_ip.clone();
+            if g.uplink.as_ref() != Some(&uplink) {
+                g.uplink = Some(uplink.clone());
+                g.internet_at = None;
+                g.probe_fails = 0;
+            }
         }
 
         // The terminal address is what the portal sees; without it the campus
@@ -719,7 +733,9 @@ impl Worker {
             } else {
                 cfg.check_net_url.clone()
             };
-            let redir = portal::probe_campus_redirect(&ni.ipv4, &check, Duration::from_secs(5));
+            let redir = uplink
+                .probe_redirect(&check, Duration::from_secs(5))
+                .unwrap_or_default();
             if redir.known() {
                 if !redir.wlan_user_ip.is_empty() {
                     cfg.wlanuserip = redir.wlan_user_ip.clone();
@@ -769,7 +785,7 @@ impl Worker {
         } else {
             cfg.wlanuserip.clone()
         };
-        let np = portal::discover_portal_with(
+        let np = uplink.discover_portal(
             &local_ip,
             &cfg.wlanacip,
             &cfg.portal_url,
@@ -831,7 +847,6 @@ impl Worker {
         }
 
         let mut cdc = self.new_client(&cfg, &ni, &np);
-        cdc.set_terminal(&ni.ipv4, &ni.mac, &ni.gateway);
         cdc.handshake()
             .map_err(|e| Error::Msg(format!("handshake: {e}")))?;
         // A ticket is always worth having; an already-live session shows up at the
@@ -910,6 +925,7 @@ impl Worker {
             Ok(()) => "keepalive stopped".to_string(),
             Err(e) => support::first_line(&e.to_string()),
         };
+        self.logf(&format!("keepalive ended: {msg}"));
         {
             let mut g = self.inner.lock().unwrap();
             g.logged_in = false;
@@ -1207,6 +1223,25 @@ fn sampled_at_json(at: Option<esurfing_uplink_core::clock::Stamp>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_only_session_retries_after_three_consecutive_misses() {
+        let w = worker_without_a_session();
+        w.set_gateway(true);
+        w.note_probe(false);
+        w.note_probe(true);
+        w.note_probe(false);
+        w.note_probe(false);
+        assert!(w.is_online());
+        w.note_probe(false);
+        assert!(!w.is_online());
+
+        w.set_online(true);
+        for _ in 0..3 {
+            w.note_probe(false);
+        }
+        assert!(w.is_online(), "a live local keepalive owns the session");
+    }
 
     #[test]
     fn a_102_is_online_only_when_the_link_answers() {

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use super::{uplink::header, Uplink};
 use crate::netif::{self, Info};
 use crate::Error;
 
@@ -24,11 +25,6 @@ pub const DEFAULT_CHECK_URL: &str = "http://www.189.cn/";
 /// usually redirects, but some answer 200 with a meta refresh or a script that
 /// navigates; reading the first few kilobytes covers both.
 const MAX_REDIRECT_BODY: u64 = 8 << 10;
-
-/// Ceiling on a raw reply read off the bound socket: the body cap above plus room
-/// for the status line and headers. Go caps only the body because `net/http` has
-/// already parsed the headers away; here both arrive on the same stream.
-const MAX_RESPONSE_BYTES: usize = MAX_REDIRECT_BODY as usize + (32 << 10);
 
 /// How much of the campus address space we trust: the terminal address handed out
 /// by the portal (172.18.80.48) plus its /16 (172.18.0.0/16). A hotspot lives in
@@ -163,484 +159,29 @@ pub(crate) fn clear_hooks() {
 /// Dial `hostport` from `local_ip`, so the test proves that *this* adapter can
 /// reach the portal.
 ///
-/// This is Go's `BindProbe` (`internal/portal/campus.go:22`): the connection's
-/// source address is `local_ip`, which `std` cannot express, so the socket is
-/// built through WinSock on Windows and `libc` on unix — non-blocking `connect`,
-/// wait for writability up to `timeout`, then read `SO_ERROR`. An address this
-/// machine does not own therefore fails at `bind` before a packet is sent, and
-/// the endpoint still has to accept the connection.
-///
-/// `local_ip` keeps Go's parsing rule: an empty or unparsable address degrades to
-/// an unbound dial, so the default route decides.
+/// Legacy address-only callers treat a malformed address as an unbound dial.
+/// Instance paths always use the selected adapter directly.
 pub fn bind_probe(
     local_ip: &str,
     hostport: &str,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
+    let ip = local_ip.trim();
+    let uplink = if ip.parse::<std::net::IpAddr>().is_ok() {
+        Uplink::source(ip)
+    } else {
+        Uplink::default()
+    };
+    probe_on(&uplink, hostport, timeout)
+}
+
+pub(super) fn probe_on(uplink: &Uplink, hostport: &str, timeout: Duration) -> Result<(), String> {
     if let Some(hook) = probe_hook() {
-        return hook(local_ip, hostport, timeout);
+        return hook(&uplink.ip, hostport, timeout);
     }
-    default_bind_probe(local_ip, hostport, timeout)
-}
-
-fn default_bind_probe(
-    local_ip: &str,
-    hostport: &str,
-    timeout: Duration,
-) -> std::result::Result<(), String> {
-    // Go ignores a `net.ParseIP` failure, so a blank and a malformed address both
-    // mean "let the default route decide".
-    let local = match local_ip.trim() {
-        "" => None,
-        text => text.parse::<std::net::IpAddr>().ok(),
-    };
-    let addrs = hostport
-        .to_socket_addrs()
-        .map_err(|err| format!("resolving {hostport}: {err}"))?;
-    let mut last = format!("{hostport} resolved to no address");
-    for addr in addrs {
-        match dial_bound(local, addr, timeout) {
-            Ok(()) => return Ok(()),
-            Err(err) => last = err,
-        }
-    }
-    Err(last)
-}
-
-/// One connection attempt: bound when `local` is known, otherwise Go's unbound
-/// dial (a zero timeout means "no timeout", as `net.Dialer.Timeout` does).
-fn dial_bound(
-    local: Option<std::net::IpAddr>,
-    remote: std::net::SocketAddr,
-    timeout: Duration,
-) -> std::result::Result<(), String> {
-    let Some(local) = local else {
-        let stream = if timeout.is_zero() {
-            std::net::TcpStream::connect(remote)
-        } else {
-            std::net::TcpStream::connect_timeout(&remote, timeout)
-        };
-        let stream = stream.map_err(|err| format!("{remote}: {err}"))?;
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return Ok(());
-    };
-    if local.is_ipv4() != remote.is_ipv4() {
-        return Err(format!(
-            "binding {local}: address family does not match {remote}"
-        ));
-    }
-    connect_bound(local, remote, timeout)
-        .map_err(|err| format!("binding {local} for {remote}: {err}"))
-}
-
-#[cfg(windows)]
-fn connect_bound(
-    local: std::net::IpAddr,
-    remote: std::net::SocketAddr,
-    timeout: Duration,
-) -> std::result::Result<(), String> {
-    winsock::connect_bound(local, remote, timeout)
-}
-
-#[cfg(unix)]
-fn connect_bound(
-    local: std::net::IpAddr,
-    remote: std::net::SocketAddr,
-    timeout: Duration,
-) -> std::result::Result<(), String> {
-    posix::connect_bound(local, remote, timeout)
-}
-
-#[cfg(not(any(windows, unix)))]
-fn connect_bound(
-    local: std::net::IpAddr,
-    remote: std::net::SocketAddr,
-    timeout: Duration,
-) -> std::result::Result<(), String> {
-    let _ = (local, remote, timeout);
-    Err("binding a source address is unsupported on this platform".to_string())
-}
-
-/// A bound TCP connect through WinSock: `std` cannot set a source address, and
-/// `windows-sys` already carries the `Win32_Networking_WinSock` bindings.
-#[cfg(windows)]
-mod winsock {
-    use std::io;
-    use std::mem::{size_of, zeroed};
-    use std::net::{IpAddr, SocketAddr};
-    use std::sync::OnceLock;
-    use std::time::Duration;
-
-    use windows_sys::Win32::Networking::WinSock::{
-        bind, closesocket, connect, getsockopt, ioctlsocket, select, socket, WSAGetLastError,
-        WSAStartup, AF_INET, AF_INET6, FD_SET, FIONBIO, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR,
-        SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
-        TIMEVAL, WSADATA, WSAEWOULDBLOCK,
-    };
-
-    /// WinSock has to be initialised once per process before any socket call.
-    fn wsa_start() -> Result<(), String> {
-        static START: OnceLock<Result<(), String>> = OnceLock::new();
-        START
-            .get_or_init(|| {
-                // SAFETY: `WSADATA` is plain storage that WinSock fills in.
-                let code = unsafe {
-                    let mut data: WSADATA = zeroed();
-                    WSAStartup(0x0202, &mut data)
-                };
-                if code == 0 {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "WSAStartup: {}",
-                        io::Error::from_raw_os_error(code)
-                    ))
-                }
-            })
-            .clone()
-    }
-
-    /// Owned socket; `closesocket` runs even on an early return.
-    struct Socket(SOCKET);
-
-    impl Drop for Socket {
-        fn drop(&mut self) {
-            // SAFETY: the handle is owned by this guard and closed exactly once.
-            unsafe {
-                closesocket(self.0);
-            }
-        }
-    }
-
-    /// Storage for either address family; WinSock only reads the `sockaddr` prefix.
-    #[repr(C)]
-    union Name {
-        v4: SOCKADDR_IN,
-        v6: SOCKADDR_IN6,
-    }
-
-    fn name_of(addr: &SocketAddr) -> (Name, i32) {
-        // SAFETY: the union is written field-by-field and read as a `sockaddr`
-        // prefix of the initialised variant.
-        unsafe {
-            match addr {
-                SocketAddr::V4(v4) => {
-                    let mut name: SOCKADDR_IN = zeroed();
-                    name.sin_family = AF_INET;
-                    name.sin_port = v4.port().to_be();
-                    name.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
-                    (Name { v4: name }, size_of::<SOCKADDR_IN>() as i32)
-                }
-                SocketAddr::V6(v6) => {
-                    let mut name: SOCKADDR_IN6 = zeroed();
-                    name.sin6_family = AF_INET6;
-                    name.sin6_port = v6.port().to_be();
-                    name.sin6_addr.u.Byte = v6.ip().octets();
-                    name.Anonymous.sin6_scope_id = v6.scope_id();
-                    (Name { v6: name }, size_of::<SOCKADDR_IN6>() as i32)
-                }
-            }
-        }
-    }
-
-    /// A non-blocking `connect` reports failure through `SO_ERROR` once `select`
-    /// says the socket is writable.
-    ///
-    /// # Safety
-    /// `fd` must be an open socket handle.
-    unsafe fn wait_writable(fd: SOCKET, timeout: Duration) -> Result<(), String> {
-        let mut writefds = FD_SET {
-            fd_count: 1,
-            fd_array: [0; 64],
-        };
-        writefds.fd_array[0] = fd;
-        let tv = TIMEVAL {
-            tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
-            tv_usec: timeout.subsec_micros() as i32,
-        };
-        let deadline = if timeout.is_zero() {
-            std::ptr::null()
-        } else {
-            &tv as *const TIMEVAL
-        };
-        let ready = select(
-            0,
-            std::ptr::null_mut(),
-            &mut writefds,
-            std::ptr::null_mut(),
-            deadline,
-        );
-        if ready == 0 {
-            return Err(format!("timed out after {timeout:?}"));
-        }
-        if ready == SOCKET_ERROR {
-            return Err(io::Error::from_raw_os_error(WSAGetLastError()).to_string());
-        }
-        let mut code: i32 = 0;
-        let mut len = size_of::<i32>() as i32;
-        if getsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_ERROR,
-            (&mut code as *mut i32).cast(),
-            &mut len,
-        ) == SOCKET_ERROR
-        {
-            return Err(io::Error::from_raw_os_error(WSAGetLastError()).to_string());
-        }
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code).to_string());
-        }
-        Ok(())
-    }
-
-    /// Open the socket, bind it to `local` and complete a non-blocking connect.
-    /// The handle stays inside its owning guard so every early return closes it.
-    fn owned_connect(
-        local: IpAddr,
-        remote: SocketAddr,
-        timeout: Duration,
-    ) -> Result<Socket, String> {
-        wsa_start()?;
-        let family = if remote.is_ipv4() {
-            AF_INET as i32
-        } else {
-            AF_INET6 as i32
-        };
-        // SAFETY: every call below is the documented WinSock sequence for a
-        // non-blocking connect on a socket this function owns; each pointer points
-        // at a live local with the layout the WinSock headers define.
-        unsafe {
-            let handle = socket(family, SOCK_STREAM, IPPROTO_TCP);
-            if handle == INVALID_SOCKET {
-                return Err(io::Error::from_raw_os_error(WSAGetLastError()).to_string());
-            }
-            let sock = Socket(handle);
-            let fd = sock.0;
-
-            let mut on: u32 = 1;
-            if ioctlsocket(fd, FIONBIO, &mut on) == SOCKET_ERROR {
-                return Err(io::Error::from_raw_os_error(WSAGetLastError()).to_string());
-            }
-            let (local_name, local_len) = name_of(&SocketAddr::new(local, 0));
-            if bind(
-                fd,
-                (&local_name as *const Name).cast::<SOCKADDR>(),
-                local_len,
-            ) == SOCKET_ERROR
-            {
-                return Err(io::Error::from_raw_os_error(WSAGetLastError()).to_string());
-            }
-            let (remote_name, remote_len) = name_of(&remote);
-            if connect(
-                fd,
-                (&remote_name as *const Name).cast::<SOCKADDR>(),
-                remote_len,
-            ) == SOCKET_ERROR
-            {
-                let code = WSAGetLastError();
-                if code != WSAEWOULDBLOCK {
-                    return Err(io::Error::from_raw_os_error(code).to_string());
-                }
-                wait_writable(fd, timeout)?;
-            }
-            Ok(sock)
-        }
-    }
-
-    /// Whether `local` can open a connection to `remote`; the socket is closed on
-    /// both paths.
-    pub(super) fn connect_bound(
-        local: IpAddr,
-        remote: SocketAddr,
-        timeout: Duration,
-    ) -> Result<(), String> {
-        owned_connect(local, remote, timeout).map(|_sock| ())
-    }
-
-    /// Connect from `local` and hand the raw handle over: the caller owns it from
-    /// here on and is responsible for closing it.
-    pub(super) fn open_bound(
-        local: IpAddr,
-        remote: SocketAddr,
-        timeout: Duration,
-    ) -> Result<SOCKET, String> {
-        let sock = owned_connect(local, remote, timeout)?;
-        let raw = sock.0;
-        // Ownership moves to the caller; the guard must not close it here.
-        std::mem::forget(sock);
-        Ok(raw)
-    }
-}
-
-/// The same bound connect on unix: `socket`/`bind`/`O_NONBLOCK`/`connect`, then
-/// `poll` for writability and `SO_ERROR`.
-#[cfg(unix)]
-mod posix {
-    use std::io;
-    use std::mem::{size_of, zeroed};
-    use std::net::{IpAddr, SocketAddr};
-    use std::time::Duration;
-
-    /// Owned descriptor; `close` runs even on an early return.
-    struct Fd(libc::c_int);
-
-    impl Drop for Fd {
-        fn drop(&mut self) {
-            // SAFETY: the descriptor is owned by this guard and closed exactly once.
-            unsafe {
-                libc::close(self.0);
-            }
-        }
-    }
-
-    fn name_of(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
-        // SAFETY: both sockaddr variants fit in `sockaddr_storage`, and `zeroed`
-        // leaves the flowinfo/scope and BSD length fields at zero.
-        unsafe {
-            let mut storage: libc::sockaddr_storage = zeroed();
-            match addr {
-                SocketAddr::V4(v4) => {
-                    let mut name: libc::sockaddr_in = zeroed();
-                    name.sin_family = libc::AF_INET as libc::sa_family_t;
-                    name.sin_port = v4.port().to_be();
-                    name.sin_addr = libc::in_addr {
-                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                    };
-                    std::ptr::write((&mut storage as *mut libc::sockaddr_storage).cast(), name);
-                    (storage, size_of::<libc::sockaddr_in>() as libc::socklen_t)
-                }
-                SocketAddr::V6(v6) => {
-                    let mut name: libc::sockaddr_in6 = zeroed();
-                    name.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                    name.sin6_port = v6.port().to_be();
-                    name.sin6_addr = libc::in6_addr {
-                        s6_addr: v6.ip().octets(),
-                    };
-                    name.sin6_scope_id = v6.scope_id();
-                    std::ptr::write((&mut storage as *mut libc::sockaddr_storage).cast(), name);
-                    (storage, size_of::<libc::sockaddr_in6>() as libc::socklen_t)
-                }
-            }
-        }
-    }
-
-    /// A non-blocking `connect` reports failure through `SO_ERROR` once `poll`
-    /// says the socket is writable.
-    ///
-    /// # Safety
-    /// `fd` must be an open socket descriptor.
-    unsafe fn wait_writable(fd: libc::c_int, timeout: Duration) -> Result<(), String> {
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let millis = if timeout.is_zero() {
-            -1
-        } else {
-            timeout.as_millis().min(i32::MAX as u128) as libc::c_int
-        };
-        let ready = libc::poll(&mut pollfd, 1, millis);
-        if ready == 0 {
-            return Err(format!("timed out after {timeout:?}"));
-        }
-        if ready < 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        let mut code: libc::c_int = 0;
-        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-        if libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&mut code as *mut libc::c_int).cast(),
-            &mut len,
-        ) != 0
-        {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code).to_string());
-        }
-        Ok(())
-    }
-
-    /// Open the descriptor, bind it to `local` and complete a non-blocking connect.
-    /// The descriptor stays inside its owning guard so every early return closes it.
-    fn owned_connect(local: IpAddr, remote: SocketAddr, timeout: Duration) -> Result<Fd, String> {
-        let family = if remote.is_ipv4() {
-            libc::AF_INET
-        } else {
-            libc::AF_INET6
-        };
-        // SAFETY: every call below is the documented BSD sockets sequence for a
-        // non-blocking connect on a descriptor this function owns; each pointer
-        // points at a live local of the right type.
-        unsafe {
-            let raw = libc::socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP);
-            if raw < 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-            let fd = Fd(raw);
-
-            let flags = libc::fcntl(raw, libc::F_GETFL);
-            if flags < 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-            if libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-            let (local_name, local_len) = name_of(&SocketAddr::new(local, 0));
-            if libc::bind(
-                raw,
-                (&local_name as *const libc::sockaddr_storage).cast(),
-                local_len,
-            ) != 0
-            {
-                return Err(io::Error::last_os_error().to_string());
-            }
-            let (remote_name, remote_len) = name_of(&remote);
-            if libc::connect(
-                raw,
-                (&remote_name as *const libc::sockaddr_storage).cast(),
-                remote_len,
-            ) != 0
-            {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(code) if code == libc::EINPROGRESS || code == libc::EWOULDBLOCK => {}
-                    _ => return Err(err.to_string()),
-                }
-                wait_writable(raw, timeout)?;
-            }
-            Ok(fd)
-        }
-    }
-
-    /// Whether `local` can open a connection to `remote`; the descriptor is closed
-    /// on both paths.
-    pub(super) fn connect_bound(
-        local: IpAddr,
-        remote: SocketAddr,
-        timeout: Duration,
-    ) -> Result<(), String> {
-        owned_connect(local, remote, timeout).map(|_fd| ())
-    }
-
-    /// Connect from `local` and hand the raw descriptor over: the caller owns it
-    /// from here on and is responsible for closing it.
-    pub(super) fn open_bound(
-        local: IpAddr,
-        remote: SocketAddr,
-        timeout: Duration,
-    ) -> Result<libc::c_int, String> {
-        let fd = owned_connect(local, remote, timeout)?;
-        let raw = fd.0;
-        // Ownership moves to the caller; the guard must not close it here.
-        std::mem::forget(fd);
-        Ok(raw)
-    }
+    uplink
+        .tcp_probe(hostport, timeout)
+        .map_err(|err| format!("connecting from {} to {hostport}: {err}", uplink.ip))
 }
 
 /// Reports whether `hostport` accepts a TCP connection within `timeout`.
@@ -681,12 +222,13 @@ pub fn in_campus_subnet(ip: &str, wlan_ip: &str) -> bool {
     u32::from(a) & mask == u32::from(b) & mask
 }
 
-fn probe_any(local_ip: &str, hosts: &[String], timeout: Duration) -> bool {
+fn probe_any(iface: &Info, hosts: &[String], timeout: Duration) -> bool {
+    let uplink = Uplink::from(iface);
     for host in hosts {
         if host.is_empty() {
             continue;
         }
-        if bind_probe(local_ip, host, timeout).is_ok() {
+        if probe_on(&uplink, host, timeout).is_ok() {
             return true;
         }
     }
@@ -706,7 +248,7 @@ pub fn find_campus_interface(
         if !wlan_ip.is_empty() && !in_campus_subnet(&iface.ipv4, wlan_ip) {
             continue;
         }
-        if probe_any(&iface.ipv4, hosts, timeout) {
+        if probe_any(iface, hosts, timeout) {
             return Some(iface.clone());
         }
     }
@@ -734,7 +276,7 @@ pub fn campus_verdict(
             source: "subnet".to_string(),
         };
     }
-    if probe_any(&iface.ipv4, hosts, timeout) {
+    if probe_any(iface, hosts, timeout) {
         return Verdict {
             campus: false,
             known: false,
@@ -777,7 +319,7 @@ pub fn campus_verdict_with_redirect(
             CampusRedirect::default(),
         );
     }
-    let redirect = probe_redirect_hooked(&iface.ipv4, check_url, timeout).unwrap_or_default();
+    let redirect = probe_redirect_hooked(iface, check_url, timeout).unwrap_or_default();
     if redirect.campus {
         return (
             Verdict {
@@ -789,7 +331,7 @@ pub fn campus_verdict_with_redirect(
             redirect,
         );
     }
-    let reach = probe_any(&iface.ipv4, hosts, timeout);
+    let reach = probe_any(iface, hosts, timeout);
     (
         Verdict {
             campus: false,
@@ -926,55 +468,38 @@ fn timeout_or_default(timeout: Duration) -> Duration {
 /// Ask the configured check address whether this machine is being redirected into a
 /// campus portal.
 ///
-/// With a local IPv4 address and a plain-`http://` check URL the request itself is
-/// sent from that address — the `Dialer.LocalAddr` half of Go's
-/// `ProbeCampusRedirect` — so the answer belongs to one uplink instead of to the
-/// machine's default route. An empty or unparsable address keeps the shared client,
-/// exactly like Go's `ip.To4() != nil` guard, and an `https://` check URL also goes
-/// through `ureq` because the bound socket path carries no TLS (both the default and
-/// the real portal are plain `http://`).
+/// Bind the actual request, even when the check URL uses HTTPS.
 pub fn try_probe_campus_redirect(
     local_ip: &str,
     check_url: &str,
     timeout: Duration,
 ) -> crate::Result<CampusRedirect> {
-    let check_url = check_url_or_default(check_url);
-    let timeout = timeout_or_default(timeout);
-    // Go builds the redirect client and only then swaps in a bound dialer, so a
-    // source address that cannot be bound is a transport error and never a fallback
-    // to the default route.
-    let (status, location, body) = match parse_v4(local_ip) {
-        Some(local) if is_plain_http(check_url) => bound_get(local, check_url, timeout)
-            .map_err(|err| Error::Http(format!("GET {check_url} from {local_ip}: {err}")))?,
-        _ => plain_get(check_url, timeout)?,
-    };
-    Ok(redirect_from_parts(status, &location, &body))
+    Uplink::source(local_ip).probe_redirect(check_url, timeout)
 }
 
-/// The unbound half of the probe: the same request through `ureq`, which is what an
-/// empty address and an `https://` check URL use.
-fn plain_get(check_url: &str, timeout: Duration) -> crate::Result<(u16, String, Vec<u8>)> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(timeout)
-        .timeout_connect(timeout)
-        .redirects(0)
-        .build();
-    let response = match agent.get(check_url).set("User-Agent", "Mozilla/5.0").call() {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(err) => return Err(Error::Http(format!("GET {check_url}: {err}"))),
-    };
-    let status = response.status();
-    let location = response
-        .header("Location")
-        .map(str::to_string)
-        .unwrap_or_default();
-    let mut body = Vec::new();
-    let _ = response
-        .into_reader()
-        .take(MAX_REDIRECT_BODY)
-        .read_to_end(&mut body);
-    Ok((status, location, body))
+impl Uplink {
+    pub fn probe_redirect(
+        &self,
+        check_url: &str,
+        timeout: Duration,
+    ) -> crate::Result<CampusRedirect> {
+        let check_url = check_url_or_default(check_url);
+        let agent = self.agent(timeout_or_default(timeout), 0);
+        let response = agent
+            .get(check_url)
+            .header("User-Agent", "Mozilla/5.0")
+            .call()
+            .map_err(|err| Error::Http(format!("GET {check_url} from {}: {err}", self.ip)))?;
+        let status = response.status().as_u16();
+        let location = header(&response, "Location").unwrap_or_default().to_owned();
+        let mut body = Vec::new();
+        let _ = response
+            .into_body()
+            .into_reader()
+            .take(MAX_REDIRECT_BODY)
+            .read_to_end(&mut body);
+        Ok(redirect_from_parts(status, &location, &body))
+    }
 }
 
 /// Turn one answer into what Go's `parseCampusRedirect` produces: the `Location`
@@ -995,224 +520,6 @@ fn redirect_from_parts(status: u16, location: &str, body: &[u8]) -> CampusRedire
     out
 }
 
-/// The pieces a raw request line and `Host` header need out of a plain-`http://` URL.
-struct HttpTarget {
-    host: String,
-    port: u16,
-    request_target: String,
-    host_header: String,
-}
-
-fn is_plain_http(url: &str) -> bool {
-    url.get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-}
-
-fn parse_http_target(url: &str) -> Option<HttpTarget> {
-    if !is_plain_http(url) {
-        return None;
-    }
-    let rest = &url[7..];
-    let (authority, request_target) = match rest.find(['/', '?']) {
-        Some(pos) if rest.as_bytes()[pos] == b'/' => (&rest[..pos], rest[pos..].to_string()),
-        Some(pos) => (&rest[..pos], format!("/{}", &rest[pos..])),
-        None => (rest, "/".to_string()),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() => (host.to_string(), port.parse::<u16>().ok()?),
-        _ => (authority.to_string(), 80),
-    };
-    if host.is_empty() || port == 0 {
-        return None;
-    }
-    let host_header = if port == 80 {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
-    Some(HttpTarget {
-        host,
-        port,
-        request_target,
-        host_header,
-    })
-}
-
-fn bound_request(target: &HttpTarget) -> Vec<u8> {
-    // No `Accept-Encoding` on purpose: a raw read must not have to undo gzip.
-    format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        target.request_target, target.host_header
-    )
-    .into_bytes()
-}
-
-/// One raw HTTP answer: status, headers and body, in arrival order.
-type RawReply = (u16, Vec<(String, String)>, Vec<u8>);
-
-/// Send one `GET` from `local` and read the reply off the same socket, returning
-/// what the redirect parse needs: status, `Location` and the body.
-#[cfg(any(windows, unix))]
-fn bound_get(
-    local: Ipv4Addr,
-    url: &str,
-    timeout: Duration,
-) -> Result<(u16, String, Vec<u8>), String> {
-    use std::net::{IpAddr, SocketAddr};
-
-    let target = parse_http_target(url).ok_or_else(|| format!("unsupported check URL {url}"))?;
-    let addrs: Vec<SocketAddr> = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|err| format!("resolve {}: {err}", target.host))?
-        .filter(SocketAddr::is_ipv4)
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("{} has no IPv4 address", target.host));
-    }
-    // Go's dialer walks the addresses in order and keeps the first that connects.
-    let mut last = String::new();
-    for addr in addrs {
-        match bound_stream(IpAddr::V4(local), addr, timeout) {
-            Ok(stream) => {
-                let (status, headers, body) = bound_exchange(stream, &target, timeout)?;
-                let location = header_value(&headers, "location").unwrap_or_default();
-                return Ok((status, location.to_string(), body));
-            }
-            Err(err) => last = format!("{addr}: {err}"),
-        }
-    }
-    Err(last)
-}
-
-#[cfg(not(any(windows, unix)))]
-fn bound_get(
-    local: Ipv4Addr,
-    url: &str,
-    timeout: Duration,
-) -> Result<(u16, String, Vec<u8>), String> {
-    let _ = (local, url, timeout);
-    Err("binding a source address is unsupported on this platform".to_string())
-}
-
-#[cfg(windows)]
-fn bound_stream(
-    local: std::net::IpAddr,
-    remote: std::net::SocketAddr,
-    timeout: Duration,
-) -> Result<std::net::TcpStream, String> {
-    use std::os::windows::io::{FromRawSocket, RawSocket};
-
-    let raw: RawSocket = winsock::open_bound(local, remote, timeout)? as RawSocket;
-    // SAFETY: `open_bound` returned a connected socket whose ownership is handed to
-    // this stream, which closes it exactly once.
-    Ok(unsafe { std::net::TcpStream::from_raw_socket(raw) })
-}
-
-#[cfg(unix)]
-fn bound_stream(
-    local: std::net::IpAddr,
-    remote: std::net::SocketAddr,
-    timeout: Duration,
-) -> Result<std::net::TcpStream, String> {
-    use std::os::fd::FromRawFd;
-
-    let raw = posix::open_bound(local, remote, timeout)?;
-    // SAFETY: `open_bound` returned a connected descriptor whose ownership is handed
-    // to this stream, which closes it exactly once.
-    Ok(unsafe { std::net::TcpStream::from_raw_fd(raw) })
-}
-
-#[cfg(any(windows, unix))]
-fn bound_exchange(
-    mut stream: std::net::TcpStream,
-    target: &HttpTarget,
-    timeout: Duration,
-) -> Result<RawReply, String> {
-    use std::io::{ErrorKind, Write};
-
-    // The connect path left the socket non-blocking; std's timeouts need blocking
-    // I/O, and the probe is a single request, so blocking is what we want here.
-    stream
-        .set_nonblocking(false)
-        .map_err(|err| format!("non-blocking: {err}"))?;
-    if !timeout.is_zero() {
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|err| format!("write timeout: {err}"))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|err| format!("read timeout: {err}"))?;
-    }
-    stream
-        .write_all(&bound_request(target))
-        .map_err(|err| format!("send: {err}"))?;
-    stream.flush().map_err(|err| format!("send: {err}"))?;
-    let mut raw: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                raw.extend_from_slice(&chunk[..read]);
-                if body_len(&raw) >= MAX_REDIRECT_BODY as usize || raw.len() >= MAX_RESPONSE_BYTES {
-                    break;
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err) => return Err(format!("receive: {err}")),
-        }
-    }
-    parse_http_response(&raw)
-}
-
-/// Byte offset just past the blank line that ends the headers.
-fn header_end(raw: &[u8]) -> Option<usize> {
-    raw.windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-        .or_else(|| {
-            raw.windows(2)
-                .position(|window| window == b"\n\n")
-                .map(|pos| pos + 2)
-        })
-}
-
-fn body_len(raw: &[u8]) -> usize {
-    header_end(raw).map_or(0, |end| raw.len().saturating_sub(end))
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<RawReply, String> {
-    let end = header_end(raw).ok_or_else(|| "no end of headers in the reply".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..end]);
-    let body = raw[end..].to_vec();
-    let mut lines = head.split("\r\n").flat_map(|line| line.split('\n'));
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed status line: {status_line:?}"))?;
-    let mut headers = Vec::new();
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
-    }
-    Ok((status, headers, body))
-}
-
-/// Case-insensitive header lookup, the way `http.Header.Get` behaves.
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-}
-
 /// [`try_probe_campus_redirect`] with the error collapsed to "nothing learned", the
 /// shape the panel and the verdict helper consume.
 pub fn probe_campus_redirect(local_ip: &str, check_url: &str, timeout: Duration) -> CampusRedirect {
@@ -1220,7 +527,7 @@ pub fn probe_campus_redirect(local_ip: &str, check_url: &str, timeout: Duration)
 }
 
 fn probe_redirect_hooked(
-    local_ip: &str,
+    iface: &Info,
     check_url: &str,
     timeout: Duration,
 ) -> crate::Result<CampusRedirect> {
@@ -1230,8 +537,8 @@ fn probe_redirect_hooked(
     let timeout = timeout_or_default(timeout);
     let hook = redirect_hook();
     match hook {
-        Some(hook) => hook(local_ip, check_url, timeout),
-        None => try_probe_campus_redirect(local_ip, check_url, timeout),
+        Some(hook) => hook(&iface.ipv4, check_url, timeout),
+        None => Uplink::from(iface).probe_redirect(check_url, timeout),
     }
 }
 

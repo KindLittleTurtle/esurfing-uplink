@@ -17,7 +17,11 @@ if not exist "%SRC%" (
 )
 
 set "DRYRUN="
-for %%a in (%*) do if /i "%%~a"=="/dry-run" set "DRYRUN=1"
+for %%a in (%*) do (
+  if /i "%%~a"=="/dry-run" set "DRYRUN=1"
+  if /i "%%~a"=="/no-start" set "ESURFING_UPLINK_NO_START=1"
+  if /i "%%~a"=="/elevated" set "ESURFING_UPLINK_ELEVATED=1"
+)
 
 rem ---------- find the existing installation ----------
 if defined ESURFING_UPLINK_DEST (
@@ -61,22 +65,12 @@ echo   config  : "%CFG%"
 echo.
 
 if not defined DRYRUN if not defined IS_ADMIN if defined NEED_ELEVATE (
-  call :relaunch_elevated
-if defined ESURFING_UPLINK_ELEVATED (
-  echo ERROR: the elevated copy is not running with administrator rights.
-  echo        Open Command Prompt with "Run as administrator" and run upgrade.cmd again.
-  set "ELEV_EXPLAINED=1"
-  exit /b 1
-)
-  if errorlevel 1 (
-    if not defined ELEV_EXPLAINED (
-      echo.
-      echo ERROR: this upgrade needs administrator rights and the elevated run failed.
-      echo        Right-click Command Prompt - Run as administrator, then run upgrade.cmd.
-    )
+  if defined ESURFING_UPLINK_ELEVATED (
+    echo ERROR: the elevated copy is not running with administrator rights.
     goto :fail
   )
-  goto :report
+  call :relaunch_elevated
+  exit /b !ERRORLEVEL!
 )
 
 for /f "delims=" %%v in ('"%DEST%\esurfing-uplink.exe" version 2^>nul') do set "OLDVER=%%v"
@@ -88,6 +82,21 @@ if defined DRYRUN (
 )
 echo.
 
+rem Check before disconnecting a working client. A disabled boot task is
+rem intentional on machines where the operator starts the client by hand.
+set "BOOT_TASK="
+schtasks /query /tn esurfing-uplink >nul 2>&1
+if not errorlevel 1 set "BOOT_TASK=1"
+if defined BOOT_TASK if not defined ESURFING_UPLINK_NO_START (
+  cscript //nologo "%~dp0_task-settings.vbs" /check-start
+  if errorlevel 1 (
+    echo Cannot confirm the task can restart. The running client was left alone.
+    echo For a manual upgrade, run upgrade.cmd /no-start and then:
+    echo   "%DEST%\esurfing-uplink.exe" -config "%CFG%" ui
+    goto :fail
+  )
+)
+
 rem ---------- stop ----------
 echo Stopping esurfing-uplink ...
 rem Ask it to stop first: a graceful exit ends the portal session, while a kill
@@ -95,8 +104,7 @@ rem leaves the gateway holding this terminal for about three minutes.
 if exist "%DEST%\esurfing-uplink.exe" "%DEST%\esurfing-uplink.exe" -config "%CFG%" stop >nul 2>&1
 call :wait_daemon
 rem Only touch the task once the daemon is gone: ending a task is a hard kill.
-schtasks /query /tn esurfing-uplink >nul 2>&1
-if not errorlevel 1 schtasks /end /tn esurfing-uplink >nul 2>&1
+if defined BOOT_TASK schtasks /end /tn esurfing-uplink >nul 2>&1
 taskkill /f /im esurfing-uplink.exe >nul 2>&1
 call :settle
 
@@ -117,20 +125,35 @@ if errorlevel 1 (
 copy /y "%~dp0esurfing-uplink-launch.vbs" "%DEST%\esurfing-uplink-launch.vbs" >nul 2>&1
 "%DEST%\esurfing-uplink.exe" path add >nul 2>&1
 
+rem Migrate the boot task even when the caller requested no immediate restart.
+if defined IS_ADMIN if defined BOOT_TASK (
+  cscript //nologo "%~dp0_task-settings.vbs" /apply
+  if errorlevel 1 echo WARNING: could not set the task power, runtime and recovery options.
+)
+
 rem ---------- restart ----------
 if defined ESURFING_UPLINK_NO_START (
   echo ESURFING_UPLINK_NO_START is set, not restarting the daemon.
   goto :report
 )
-schtasks /query /tn esurfing-uplink >nul 2>&1
-if errorlevel 1 (
+if not defined BOOT_TASK (
   echo Restarting through the startup shortcut path ...
   start "" wscript.exe //nologo "%DEST%\esurfing-uplink-launch.vbs" "%CFG%"
 ) else (
   echo Restarting scheduled task "esurfing-uplink" ...
-  schtasks /run /tn esurfing-uplink >nul 2>&1
+  schtasks /run /tn esurfing-uplink
+  if errorlevel 1 goto :startfail
 )
-call :settle
+for /l %%i in (1,1,10) do (
+  "%DEST%\esurfing-uplink.exe" -config "%CFG%" status --check-panel >nul 2>&1
+  if not errorlevel 1 goto :report
+  ping -n 2 127.0.0.1 >nul
+)
+:startfail
+echo ERROR: the binary was replaced but the new control panel did not start.
+echo Check the boot task and the daemon log. To start manually:
+echo   "%DEST%\esurfing-uplink.exe" -config "%CFG%" ui
+goto :fail
 
 :report
 echo.
@@ -143,6 +166,12 @@ if /i "!NEWVER!"=="!SRCVER!" (
 ) else (
   echo   result   : STILL OLD - the binary was not replaced
   echo              check that "%DEST%" is writable, then run upgrade.cmd again
+  goto :fail
+)
+if defined ESURFING_UPLINK_NO_START (
+  echo To start manually:
+  echo   "%DEST%\esurfing-uplink.exe" -config "%CFG%" ui
+  goto :done
 )
 echo.
 echo Verifying the connection ^(this may take a few seconds^) ...
@@ -156,14 +185,15 @@ rem ================= helpers =================
 :relaunch_elevated
 if defined ESURFING_UPLINK_NO_ELEVATE (
   echo "%DEST%" needs administrator rights, and ESURFING_UPLINK_NO_ELEVATE is set.
-  set "ELEV_EXPLAINED=1"
   exit /b 1
 )
 echo "%DEST%" is a protected location.
 echo Asking for administrator rights - please confirm the UAC prompt ...
 set "HELPER=!SCRATCH!\esurfing-uplink-upgrade-!RANDOM!!RANDOM!.cmd"
 > "!HELPER!" echo @echo off
->>"!HELPER!" echo call "%~f0" /elevated
+set "START_FLAG="
+if defined ESURFING_UPLINK_NO_START set "START_FLAG=/no-start"
+>>"!HELPER!" echo call "%~f0" /elevated !START_FLAG!
 rem Never spawn a second elevated copy: the child inherits this marker, so a
 rem refused or silently non-elevated UAC cannot turn into a window storm.
 set "ESURFING_UPLINK_ELEVATED=1"

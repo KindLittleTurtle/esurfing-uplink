@@ -35,6 +35,15 @@ install.cmd            :: 当前用户，装到 %LOCALAPPDATA%\EsurfingUplink，
 install.cmd /system    :: 整机安装，%ProgramFiles%，SYSTEM 计划任务
 ```
 
+整机安装或以管理员身份升级后，计划任务允许电池供电时启动和继续运行，取消运行时限。
+如果监护进程本身失败，默认每分钟重试一次，最多三次。已有的重试策略会保留。
+旧版整机安装也可以在解压目录用管理员终端运行
+`cscript //nologo _task-settings.vbs /apply`，只更新已有任务的设置，不启动客户端。
+
+如果已禁用开机任务，普通升级会在停止客户端前退出。需要手动启动时，在解压目录执行
+`upgrade.cmd /no-start`，升级完成后运行 `esurfing-uplink ui`。升级会断开当前会话，
+并保留任务的禁用状态。自动重启时，脚本会用 `status --check-panel` 确认新版面板已响应。
+
 Linux（发布包 tar.gz）：
 
 ```sh

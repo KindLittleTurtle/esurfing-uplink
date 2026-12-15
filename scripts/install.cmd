@@ -167,6 +167,8 @@ if defined IS_ADMIN (
     echo WARNING: could not register the scheduled task, falling back to the startup folder.
   ) else (
     echo Registered scheduled task "esurfing-uplink" ^(boot, SYSTEM^).
+    cscript //nologo "%HERE%_task-settings.vbs" /apply
+    if errorlevel 1 echo WARNING: could not set the task power, runtime and recovery options.
     rem The panel listens on every interface; without a rule the Windows firewall
     rem drops inbound connections from the LAN even though the port is open.
     netsh advfirewall firewall show rule name="esurfing-uplink control panel" >nul 2>&1

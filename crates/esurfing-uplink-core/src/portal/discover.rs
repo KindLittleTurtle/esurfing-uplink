@@ -6,6 +6,10 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use super::{
+    uplink::{header, Response},
+    Uplink,
+};
 use crate::portal::campus::{self, CampusRedirect};
 use crate::{Error, Result};
 
@@ -99,7 +103,7 @@ pub fn online() -> bool {
 /// [`online`] with an explicit probe list. An empty list falls back to the built-in
 /// probes.
 pub fn online_with(urls: &[String]) -> bool {
-    online_probe("", urls)
+    Uplink::default().online(urls)
 }
 
 /// [`online`] for one particular local address.
@@ -108,63 +112,45 @@ pub fn online_with(urls: &[String]) -> bool {
 /// probe through either of them, so an instance that is not logged in can look
 /// online because its neighbour is.
 ///
-/// Deviation from Go: `ureq` cannot bind the outgoing socket, so the source address
-/// is proven by [`campus::bind_probe`] first; when that fails the uplink is not ours
-/// and the answer is "no" rather than a silent fall back to the default route.
 pub fn online_from(local_ip: &str, urls: &[String]) -> bool {
-    online_probe(local_ip, urls)
+    Uplink::source(local_ip).online(urls)
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(timeout)
-        .timeout_connect(timeout)
-        .redirects(0)
-        .build()
-}
-
-fn online_probe(local_ip: &str, urls: &[String]) -> bool {
-    let probes: Vec<String> = if urls.is_empty() {
-        PROBE_URLS.iter().map(|url| url.to_string()).collect()
-    } else {
-        urls.to_vec()
-    };
-    let client = agent(ONLINE_TIMEOUT);
-    for url in probes {
-        if !local_ip.is_empty() {
-            let Some(hostport) = hostport_of(&url) else {
-                continue;
+impl Uplink {
+    pub fn online(&self, urls: &[String]) -> bool {
+        let probes: Vec<String> = if urls.is_empty() {
+            PROBE_URLS.iter().map(|url| url.to_string()).collect()
+        } else {
+            urls.to_vec()
+        };
+        let client = self.agent(ONLINE_TIMEOUT, 0);
+        for url in probes {
+            let response = match client.get(&url).call() {
+                Ok(response) => response,
+                Err(_) => continue,
             };
-            if campus::bind_probe(local_ip, &hostport, ONLINE_TIMEOUT).is_err() {
-                continue;
+            let status = response.status().as_u16();
+            let location = header(&response, "Location").unwrap_or("").to_string();
+            drain(response);
+            if status == 204 || (status == 200 && !location.contains("wlanuserip")) {
+                return true;
+            }
+            if !location.is_empty()
+                && !location.contains("wlanuserip")
+                && !location.contains("sdxfailed")
+                && status != 302
+                && status != 301
+            {
+                return true;
             }
         }
-        let response = match client.get(&url).call() {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(_) => continue,
-        };
-        let status = response.status();
-        let location = response.header("Location").unwrap_or("").to_string();
-        drain(response);
-        if status == 204 || (status == 200 && !location.contains("wlanuserip")) {
-            return true;
-        }
-        if !location.is_empty()
-            && !location.contains("wlanuserip")
-            && !location.contains("sdxfailed")
-            && status != 302
-            && status != 301
-        {
-            return true;
-        }
+        false
     }
-    false
 }
 
-fn drain(response: ureq::Response) {
+fn drain(response: Response) {
     let mut sink = std::io::sink();
-    let _ = std::io::copy(&mut response.into_reader(), &mut sink);
+    let _ = std::io::copy(&mut response.into_body().into_reader(), &mut sink);
 }
 
 /// The school a portal serves is announced in the headers of the redirect it
@@ -175,10 +161,9 @@ fn drain(response: ureq::Response) {
 /// reads exactly these three fields out of the response, and stores them only
 /// when all three are present. The same function picks up `wlanuserip` and
 /// `wlanacip` there, which is why a fresh machine needs no configuration at all.
-fn school_headers(response: &ureq::Response) -> (String, String, String) {
+fn school_headers(response: &Response) -> (String, String, String) {
     let field = |name: &str| {
-        response
-            .header(name)
+        header(response, name)
             .unwrap_or("")
             .trim()
             .trim_matches('"')
@@ -194,24 +179,22 @@ fn school_complete(school: &(String, String, String)) -> bool {
 /// Ask a portal page for the school it belongs to; the portal may answer with
 /// another redirect, so follow a few hops. Only plain http is probed: the campus
 /// portal speaks http and that is the only scheme the probes use.
-fn school_from_portal(url: &str, depth: u8) -> (String, String, String) {
+fn school_from_portal(client: &ureq::Agent, url: &str, depth: u8) -> (String, String, String) {
     let none = (String::new(), String::new(), String::new());
     if depth == 0 || !url.starts_with("http://") {
         return none;
     }
-    let client = agent(REDIRECT_TIMEOUT);
-    let response = match client.get(url).set("User-Agent", "Mozilla/5.0").call() {
+    let response = match client.get(url).header("User-Agent", "Mozilla/5.0").call() {
         Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
         Err(_) => return none,
     };
     let school = school_headers(&response);
-    let location = response.header("Location").unwrap_or("").to_string();
+    let location = header(&response, "Location").unwrap_or("").to_string();
     drain(response);
     if school_complete(&school) || location.is_empty() {
         return school;
     }
-    school_from_portal(&join_url(url, &location), depth - 1)
+    school_from_portal(client, &join_url(url, &location), depth - 1)
 }
 
 /// Find the portal address and terminal parameters.
@@ -236,80 +219,104 @@ pub fn discover_portal_with(
     cdc_server: &str,
     probes: &[String],
 ) -> Result<NetParams> {
-    let mut params = NetParams {
-        wlan_user_ip: wlan_user_ip.to_string(),
-        wlan_ac_ip: wlan_ac_ip.to_string(),
-        portal_base: portal_base.to_string(),
-        cdc_server: cdc_server.to_string(),
-        wlan_ac_name: String::new(),
-        redirect: CampusRedirect::default(),
-        school_id: String::new(),
-        domain: String::new(),
-        area: String::new(),
-    };
-    if params.portal_base.is_empty() || params.wlan_ac_ip.is_empty() {
-        if let Ok((location, school)) = probe_redirect(probes) {
-            let parsed = campus::parse_campus_redirect(&location, 302);
-            params.wlan_ac_name = parsed.wlan_ac_name.clone();
-            params.school_id = school.0;
-            params.domain = school.1;
-            params.area = school.2;
-            if !parsed.wlan_user_ip.is_empty() && params.wlan_user_ip.is_empty() {
-                params.wlan_user_ip = parsed.wlan_user_ip.clone();
-            }
-            if !parsed.wlan_ac_ip.is_empty() {
-                params.wlan_ac_ip = parsed.wlan_ac_ip.clone();
-            }
-            if params.portal_base.is_empty() {
-                if let Some((scheme, authority, _)) = split_url(&location) {
-                    params.portal_base = format!("{scheme}://{authority}");
+    Uplink::source(wlan_user_ip).discover_portal(
+        wlan_user_ip,
+        wlan_ac_ip,
+        portal_base,
+        cdc_server,
+        probes,
+    )
+}
+
+impl Uplink {
+    pub fn discover_portal(
+        &self,
+        wlan_user_ip: &str,
+        wlan_ac_ip: &str,
+        portal_base: &str,
+        cdc_server: &str,
+        probes: &[String],
+    ) -> Result<NetParams> {
+        let mut params = NetParams {
+            wlan_user_ip: wlan_user_ip.to_string(),
+            wlan_ac_ip: wlan_ac_ip.to_string(),
+            portal_base: portal_base.to_string(),
+            cdc_server: cdc_server.to_string(),
+            wlan_ac_name: String::new(),
+            redirect: CampusRedirect::default(),
+            school_id: String::new(),
+            domain: String::new(),
+            area: String::new(),
+        };
+        if params.portal_base.is_empty() || params.wlan_ac_ip.is_empty() {
+            if let Ok((location, school)) = probe_redirect(self, probes) {
+                let parsed = campus::parse_campus_redirect(&location, 302);
+                params.wlan_ac_name = parsed.wlan_ac_name.clone();
+                params.school_id = school.0;
+                params.domain = school.1;
+                params.area = school.2;
+                if !parsed.wlan_user_ip.is_empty() && params.wlan_user_ip.is_empty() {
+                    params.wlan_user_ip = parsed.wlan_user_ip.clone();
                 }
+                if !parsed.wlan_ac_ip.is_empty() {
+                    params.wlan_ac_ip = parsed.wlan_ac_ip.clone();
+                }
+                if params.portal_base.is_empty() {
+                    if let Some((scheme, authority, _)) = split_url(&location) {
+                        params.portal_base = format!("{scheme}://{authority}");
+                    }
+                }
+                params.redirect = parsed;
             }
-            params.redirect = parsed;
         }
-    }
-    if params.cdc_server.trim().is_empty() {
-        if let Ok(host) = probe_cdc_servers(&params.wlan_user_ip, CDC_TIMEOUT) {
-            params.cdc_server = host;
+        if params.cdc_server.trim().is_empty() {
+            if let Ok(host) = probe_cdc_on(self, CDC_TIMEOUT) {
+                params.cdc_server = host;
+            }
         }
-    }
-    // A missing WLANACIP is not fatal: the cdc request only carries the controller
-    // address in its query string, not in the ticket body, and the machine may well
-    // be already online so the captive portal never redirects us.
-    if params.portal_base.is_empty() {
-        if let Ok(base) = probe_portal_hosts() {
-            params.portal_base = base;
+        // A missing WLANACIP is not fatal: the cdc request only carries the controller
+        // address in its query string, not in the ticket body, and the machine may well
+        // be already online so the captive portal never redirects us.
+        if params.portal_base.is_empty() {
+            if let Ok(base) = probe_portal_hosts(self) {
+                params.portal_base = base;
+            }
         }
-    }
-    if params.portal_base.is_empty() {
-        return Err(Error::Config(
-            "cannot determine the web portal address; set \"portal_url\" in the config".to_string(),
-        ));
-    }
-    if params.wlan_user_ip.is_empty() {
-        return Err(Error::Config(
-            "cannot determine the local address (wlanuserip); set \"wlanuserip\" in the config"
-                .to_string(),
-        ));
-    }
-    params.wlan_user_ip = params.wlan_user_ip.trim().to_string();
-    if params.cdc_server.trim().is_empty() {
-        return Err(Error::Config(
-            "cannot determine the cdc server address; set \"cdc_server\" in the instance \
+        if params.portal_base.is_empty() {
+            return Err(Error::Config(
+                "cannot determine the web portal address; set \"portal_url\" in the config"
+                    .to_string(),
+            ));
+        }
+        if params.wlan_user_ip.is_empty() {
+            return Err(Error::Config(
+                "cannot determine the local address (wlanuserip); set \"wlanuserip\" in the config"
+                    .to_string(),
+            ));
+        }
+        params.wlan_user_ip = params.wlan_user_ip.trim().to_string();
+        if params.cdc_server.trim().is_empty() {
+            return Err(Error::Config(
+                "cannot determine the cdc server address; set \"cdc_server\" in the instance \
              (for example 121.8.177.212:7001)"
-                .to_string(),
-        ));
+                    .to_string(),
+            ));
+        }
+        Ok(params)
     }
-    Ok(params)
 }
 
 /// Return the first known cdc address reachable from `local_ip`. Binding the source
 /// address matters: on a multi-uplink box the answer has to come over the campus
 /// adapter, not over whichever route is default.
 pub fn probe_cdc_servers(local_ip: &str, timeout: Duration) -> Result<String> {
+    probe_cdc_on(&Uplink::source(local_ip), timeout)
+}
+
+fn probe_cdc_on(uplink: &Uplink, timeout: Duration) -> Result<String> {
     let mut tried: Vec<String> = Vec::new();
     for host in known_cdc_servers() {
-        match campus::bind_probe(local_ip, &host, timeout) {
+        match campus::probe_on(uplink, &host, timeout) {
             Ok(()) => return Ok(host),
             Err(err) => tried.push(format!("{host}: {err}")),
         }
@@ -320,16 +327,15 @@ pub fn probe_cdc_servers(local_ip: &str, timeout: Duration) -> Result<String> {
     )))
 }
 
-fn probe_portal_hosts() -> Result<String> {
-    let client = agent(PORTAL_PROBE_TIMEOUT);
+fn probe_portal_hosts(uplink: &Uplink) -> Result<String> {
+    let client = uplink.agent(PORTAL_PROBE_TIMEOUT, 0);
     for base in KNOWN_PORTALS {
         let url = format!("{base}/sdxfailed.jsp");
         let response = match client.get(&url).call() {
             Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
             Err(_) => continue,
         };
-        let status = response.status();
+        let status = response.status().as_u16();
         drain(response);
         if status < 500 {
             return Ok(base.to_string());
@@ -340,20 +346,19 @@ fn probe_portal_hosts() -> Result<String> {
 
 type School = (String, String, String);
 
-fn probe_redirect(probes: &[String]) -> Result<(String, School)> {
+fn probe_redirect(uplink: &Uplink, probes: &[String]) -> Result<(String, School)> {
     let probes: Vec<String> = if probes.is_empty() {
         PROBE_URLS.iter().map(|url| url.to_string()).collect()
     } else {
         probes.to_vec()
     };
-    let client = agent(REDIRECT_TIMEOUT);
+    let client = uplink.agent(REDIRECT_TIMEOUT, 0);
     for url in probes {
-        let response = match client.get(&url).set("User-Agent", "Mozilla/5.0").call() {
+        let response = match client.get(&url).header("User-Agent", "Mozilla/5.0").call() {
             Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
             Err(_) => continue,
         };
-        let location = response.header("Location").unwrap_or("").to_string();
+        let location = header(&response, "Location").unwrap_or("").to_string();
         let school = school_headers(&response);
         drain(response);
         if location.contains("wlanuserip") {
@@ -365,7 +370,7 @@ fn probe_redirect(probes: &[String]) -> Result<(String, School)> {
             let school = if school_complete(&school) {
                 school
             } else {
-                school_from_portal(&location, 3)
+                school_from_portal(&client, &location, 3)
             };
             return Ok((location, school));
         }
@@ -391,20 +396,6 @@ pub(crate) fn split_url(url: &str) -> Option<(String, String, String)> {
         authority.to_string(),
         rest[end..].to_string(),
     ))
-}
-
-/// `host:port` for an absolute URL, defaulting the port from the scheme.
-pub(crate) fn hostport_of(url: &str) -> Option<String> {
-    let (scheme, authority, _) = split_url(url)?;
-    if authority.contains(':') {
-        return Some(authority);
-    }
-    let port = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    };
-    Some(format!("{authority}:{port}"))
 }
 
 /// Resolve a possibly relative `Location` against the URL that produced it.
@@ -700,19 +691,6 @@ mod tests {
             join_url("http://1.2.3.4/", "http://5.6.7.8/?wlanuserip=1.1.1.1"),
             "http://5.6.7.8/?wlanuserip=1.1.1.1"
         );
-    }
-
-    #[test]
-    fn hostport_of_defaults_the_port() {
-        assert_eq!(
-            hostport_of("http://1.2.3.4/x").as_deref(),
-            Some("1.2.3.4:80")
-        );
-        assert_eq!(
-            hostport_of("https://1.2.3.4:8443/x").as_deref(),
-            Some("1.2.3.4:8443")
-        );
-        assert_eq!(hostport_of("garbage"), None);
     }
 
     #[test]

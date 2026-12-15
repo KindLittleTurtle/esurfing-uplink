@@ -14,6 +14,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::{uplink::header, Uplink};
 use md5::{Digest, Md5};
 
 use crate::portal::crypto::{algo_family, algo_supported, decrypt_body, encrypt_body};
@@ -29,6 +30,7 @@ const HANDSHAKE_ATTEMPTS: usize = 16;
 const TICKET_ATTEMPTS: usize = 4;
 
 pub struct CdcClient {
+    uplink: Uplink,
     pub server: String,
     pub params: String,
     pub school_id: String,
@@ -67,6 +69,7 @@ impl CdcClient {
         client_id: &str,
     ) -> Self {
         CdcClient {
+            uplink: Uplink::default(),
             server: server.to_string(),
             params: params.to_string(),
             school_id: school_id.to_string(),
@@ -93,10 +96,17 @@ impl CdcClient {
         self.last_sub.get()
     }
 
-    /// Fill the fields the portal expects inside the request payloads.
+    /// Pin all stages of this session to the same local adapter.
+    pub fn set_adapter(&mut self, info: &crate::netif::Info) {
+        self.set_terminal(&info.ipv4, &info.mac, &info.gateway);
+        self.uplink = Uplink::from(info);
+    }
+
+    /// Set a local terminal when no device name is available.
     pub fn set_terminal(&mut self, ipv4: &str, mac: &str, gateway: &str) {
         if !ipv4.is_empty() {
             self.ipv4 = ipv4.to_string();
+            self.uplink = Uplink::source(ipv4);
         }
         if !mac.is_empty() {
             self.mac = mac.to_string();
@@ -108,16 +118,6 @@ impl CdcClient {
 
     fn log(&self, line: &str) {
         (self.logger)(line);
-    }
-
-    /// A fresh agent per request: the Go transport disables keep-alives and the
-    /// portal answers `Connection: close` anyway.
-    fn agent(&self) -> ureq::Agent {
-        ureq::AgentBuilder::new()
-            .timeout(self.timeout)
-            .timeout_connect(self.timeout)
-            .redirects(10)
-            .build()
     }
 
     /// Resolve a request target the way Go's `rawPost` does: an empty or
@@ -152,38 +152,40 @@ impl CdcClient {
         let url = self.resolve_target(target);
         let checksum = crate::portal::crypto::hex_upper(&Md5::digest(body));
         let request = self
-            .agent()
+            .uplink
+            .agent(self.timeout, 10)
             .post(&url)
-            .set("User-Agent", USER_AGENT)
-            .set("Connection", "close")
-            .set("Content-Type", "text/xml")
-            .set("Algo-ID", &self.algo_id)
-            .set("Client-ID", &self.client_id)
-            .set("CDC-Checksum", &checksum)
-            .set("CDC-SchoolId", &self.school_id)
-            .set("CDC-Domain", &self.domain)
-            .set("CDC-Area", &self.area);
-        // Go's client returns an ordinary response for any status and reads the
-        // Error-Code header out of it; ureq reports 4xx/5xx as `Error::Status`, so
-        // unwrap that back into a response instead of treating it as transport.
-        let response = match request.send_bytes(body) {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(err) => return Err(Error::Http(format!("POST {url}: {err}"))),
-        };
-        let code = match response.header("Error-Code") {
+            .header("User-Agent", USER_AGENT)
+            .header("Connection", "close")
+            .header("Content-Type", "text/xml")
+            .header("Algo-ID", &self.algo_id)
+            .header("Client-ID", &self.client_id)
+            .header("CDC-Checksum", &checksum)
+            .header("CDC-SchoolId", &self.school_id)
+            .header("CDC-Domain", &self.domain)
+            .header("CDC-Area", &self.area);
+        // An HTTP error status may still carry the portal's Error-Code.
+        let response = request.send(body).map_err(|err| {
+            Error::Http(format!(
+                "POST {} from {}: {err}",
+                target.split('?').next().unwrap_or(""),
+                self.uplink.ip
+            ))
+        })?;
+        let code = match header(&response, "Error-Code") {
             Some(value) => parse_error_code(value),
             None => -1,
         };
         // The reason behind a refusal lives here: the official client reads
         // `Sub-Error` before `Error-Code` and shows its text.
-        let sub = match response.header("Sub-Error") {
+        let sub = match header(&response, "Sub-Error") {
             Some(value) => parse_error_code(value),
             None => 0,
         };
         self.last_sub.set(sub);
         let mut reply = Vec::new();
         response
+            .into_body()
             .into_reader()
             .read_to_end(&mut reply)
             .map_err(Error::Io)?;
@@ -919,7 +921,7 @@ mod tests {
 
     fn client(server: &str) -> CdcClient {
         let mut client = CdcClient::new(server, "", "1000", "portal.example", "010", "");
-        client.set_terminal("172.18.80.48", "a4:fa:76:44:ba:e8", "172.18.87.254");
+        client.set_terminal("127.0.0.1", "a4:fa:76:44:ba:e8", "172.18.87.254");
         client
     }
 

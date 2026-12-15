@@ -190,18 +190,18 @@ build_target() {
 
 	case "$how" in
 	native)
-		cargo build --release --target "$triple" >"$logfile" 2>&1
+		cargo build --locked --release --target "$triple" >"$logfile" 2>&1
 		;;
 	zig)
-		cargo zigbuild --release --target "$triple" >"$logfile" 2>&1
+		cargo zigbuild --locked --release --target "$triple" >"$logfile" 2>&1
 		;;
 	zig-unwind)
 		RUSTFLAGS="-C link-arg=-lunwind" \
-			cargo zigbuild --release --target "$triple" >"$logfile" 2>&1
+			cargo zigbuild --locked --release --target "$triple" >"$logfile" 2>&1
 		;;
 	zig-macos)
 		RUSTFLAGS="-C link-arg=-F$MACOS_STUB_ARG" \
-			cargo zigbuild --release --target "$triple" >"$logfile" 2>&1
+			cargo zigbuild --locked --release --target "$triple" >"$logfile" 2>&1
 		;;
 	esac
 }
@@ -269,7 +269,7 @@ package_target() {
 	case "$os" in
 	windows)
 		cp scripts/install.cmd scripts/upgrade.cmd scripts/uninstall.cmd "$stage/"
-		cp scripts/esurfing-uplink-launch.vbs scripts/_shortcut.vbs "$stage/"
+		cp scripts/esurfing-uplink-launch.vbs scripts/_shortcut.vbs scripts/_task-settings.vbs "$stage/"
 		;;
 	linux) cp scripts/install-linux.sh scripts/upgrade-linux.sh scripts/uninstall-linux.sh "$stage/" ;;
 	darwin)
@@ -306,6 +306,7 @@ package_target i686-unknown-linux-gnu linux 386 tar.gz zig
 package_target x86_64-apple-darwin darwin amd64 tar.gz zig-macos
 package_target aarch64-apple-darwin darwin arm64 tar.gz zig-macos
 package_target x86_64-unknown-freebsd freebsd amd64 tar.gz zig
+package_target x86_64-unknown-linux-musl openwrt amd64 tar.gz zig
 
 cp "$WORK/SHA256SUMS.txt" "$OUT/SHA256SUMS.txt"
 echo

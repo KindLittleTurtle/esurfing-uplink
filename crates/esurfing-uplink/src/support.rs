@@ -546,6 +546,8 @@ pub fn instance_from_flags(
 // ---------------------------------------------------------------------------
 // talking to a running daemon
 
+type PanelResponse = ureq::http::Response<ureq::Body>;
+
 /// A tiny cookie-keeping client: the panel answers 401 until a session exists, so
 /// every call has to be able to sign in first.
 struct Panel {
@@ -556,13 +558,21 @@ struct Panel {
 impl Panel {
     fn new(timeout: Duration) -> Panel {
         Panel {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(timeout))
+                .build()
+                .into(),
             cookie: std::sync::Mutex::new(None),
         }
     }
 
-    fn remember(&self, resp: &ureq::Response) {
-        if let Some(raw) = resp.header("set-cookie") {
+    fn remember(&self, resp: &PanelResponse) {
+        if let Some(raw) = resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+        {
             let first = raw.split(';').next().unwrap_or("").trim().to_string();
             if !first.is_empty() {
                 if let Ok(mut g) = self.cookie.lock() {
@@ -572,9 +582,9 @@ impl Panel {
         }
     }
 
-    fn with_cookie(&self, req: ureq::Request) -> ureq::Request {
+    fn with_cookie<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         match self.cookie.lock().ok().and_then(|g| g.clone()) {
-            Some(c) => req.set("Cookie", &c),
+            Some(c) => req.header("Cookie", c),
             None => req,
         }
     }
@@ -582,7 +592,7 @@ impl Panel {
     // ureq::Error is the provider's type and is large by value; boxing it would
     // mean restating every call site.
     #[allow(clippy::result_large_err)]
-    fn get(&self, url: &str) -> std::result::Result<ureq::Response, ureq::Error> {
+    fn get(&self, url: &str) -> std::result::Result<PanelResponse, ureq::Error> {
         let r = self.with_cookie(self.agent.get(url)).call();
         if let Ok(resp) = &r {
             self.remember(resp);
@@ -595,11 +605,11 @@ impl Panel {
         &self,
         url: &str,
         body: &Value,
-    ) -> std::result::Result<ureq::Response, ureq::Error> {
+    ) -> std::result::Result<PanelResponse, ureq::Error> {
         let r = self
             .with_cookie(self.agent.post(url))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+            .header("Content-Type", "application/json")
+            .send(body.to_string());
         if let Ok(resp) = &r {
             self.remember(resp);
         }
@@ -607,8 +617,8 @@ impl Panel {
     }
 }
 
-fn read_json(resp: ureq::Response) -> Option<Value> {
-    let text = resp.into_string().ok()?;
+fn read_json(resp: PanelResponse) -> Option<Value> {
+    let text = resp.into_body().read_to_string().ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     v.is_object().then_some(v)
 }
@@ -681,7 +691,7 @@ pub fn panel_api(path: &str, suffix: &str) -> Option<Value> {
     );
     let resp = match cl.get(&url) {
         Ok(r) => r,
-        Err(ureq::Error::Status(401, _)) => {
+        Err(ureq::Error::StatusCode(401)) => {
             // The panel is password-protected: sign in and try once more.
             if !panel_sign_in(&cl, path) {
                 return None;
@@ -705,7 +715,7 @@ pub fn panel_post(path: &str, endpoint: &str, body: Option<Value>) -> Option<Str
     let body = body.unwrap_or(Value::Null);
     let resp = match cl.post_json(&url, &body) {
         Ok(r) => r,
-        Err(ureq::Error::Status(401, _)) => {
+        Err(ureq::Error::StatusCode(401)) => {
             if !panel_sign_in(&cl, path) {
                 return Some(
                     "the control panel needs a session and this machine has no panel password yet\n"
@@ -717,7 +727,7 @@ pub fn panel_post(path: &str, endpoint: &str, body: Option<Value>) -> Option<Str
         Err(_) => return None,
     };
     let status = resp.status();
-    let text = resp.into_string().unwrap_or_default();
+    let text = resp.into_body().read_to_string().unwrap_or_default();
     let text = text.trim().to_string();
     if status != 200 {
         return Some(format!("daemon refused: {text}\n"));

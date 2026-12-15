@@ -1,0 +1,85 @@
+name: Build multiplatform packages
+
+on:
+  push:
+    branches:
+      - 'fix/openwrt-uplink-ci'
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust and the Windows GNU linker
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidates = @('C:\mingw64\bin','C:\msys64\mingw64\bin')
+          $gcc = $candidates | Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } | Select-Object -First 1
+          if ($gcc) { $gcc >> $env:GITHUB_PATH }
+          elseif (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $gcc = @('C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin','C:\tools\mingw64\bin') |
+              Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } | Select-Object -First 1
+            if (-not $gcc) { throw 'Windows GNU linker not found after installation' }
+            $gcc >> $env:GITHUB_PATH
+          }
+      - name: Set up checksum-verified Zig
+        shell: pwsh
+        run: |
+          $meta = (Invoke-RestMethod https://ziglang.org/download/index.json).'0.15.2'.'x86_64-windows'
+          if ($meta.tarball -ne 'https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip' -or $meta.shasum -notmatch '^[0-9a-f]{64}$') {
+            throw 'Unexpected Zig metadata'
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'zig.zip'
+          Invoke-WebRequest -Uri $meta.tarball -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $meta.shasum) { throw 'Zig checksum mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          (Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.15.2') >> $env:GITHUB_PATH
+      - name: Install cross-compiler adapter
+        run: cargo install cargo-zigbuild --locked
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build and verify all 11 platform packages
+        run: |
+          bash scripts/package.sh
+          version=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' crates/esurfing-uplink/src/cli.rs)
+          cd "../esurfing-uplink-$version"
+          if [ "$(wc -l < SHA256SUMS.txt)" -ne 11 ]; then
+            echo "Expected 11 packages; one or more targets were skipped" >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS.txt
+          test -f "esurfing-uplink-$version-openwrt-amd64.tar.gz"
+      - name: Upload packages and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: esurfing-uplink-multiplatform
+          path: |
+            ../esurfing-uplink-*/*.zip
+            ../esurfing-uplink-*/*.tar.gz
+            ../esurfing-uplink-*/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-build-logs
+          path: target/package/*.log
+          if-no-files-found: ignore

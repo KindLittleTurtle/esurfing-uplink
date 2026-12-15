@@ -40,6 +40,18 @@ install.cmd            :: this user, %LOCALAPPDATA%\EsurfingUplink, starts at si
 install.cmd /system    :: machine wide, %ProgramFiles%, SYSTEM scheduled task
 ```
 
+Machine-wide installs and elevated upgrades let the boot task start and run
+on battery power without a time limit. If the supervisor itself fails, the
+task retries three times at one-minute intervals by default. Existing retry
+policies are preserved. For an older system install, run
+`cscript //nologo _task-settings.vbs /apply` from the extracted zip in an
+administrator terminal to update the task settings without starting the client.
+
+With a disabled boot task the default upgrade exits before stopping the client.
+For manual startup, run `upgrade.cmd /no-start` and then `esurfing-uplink ui`.
+The upgrade ends active sessions and leaves the task disabled. Automatic restarts
+use `status --check-panel` to verify the new build is answering.
+
 Linux, from the release tarball:
 
 ```sh

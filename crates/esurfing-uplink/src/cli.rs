@@ -171,6 +171,7 @@ commands:\n\
 \x20 stop                                  ask the daemon to exit and end its sessions\n\
 \x20 supervise                             keep the daemon alive, restarting it if it dies\n\
 \x20 status [--instance id]                per-instance state, adapter facts, throughput\n\
+\x20 status --check-panel                  fail unless this build's control panel answers\n\
 \x20 doctor                                read-only diagnosis of the whole path\n\
 \x20 iface list                            list the adapters and who uses them\n\
 \x20 ui                                    open the control panel in a browser\n\
@@ -230,17 +231,29 @@ fn run_stop(cfg_path: &str) -> Result<()> {
 
 fn run_ui(cfg_path: &str) -> Result<()> {
     let path = state_path(cfg_path);
-    if support::panel_api(&path, "").is_none() {
+    // A locked panel can still be alive. A second supervisor would keep
+    // retrying the single-instance lock after the UI command exits.
+    if support::panel_ping(&path).is_none() {
         let exe = std::env::current_exe()?;
         let mut cmd = Command::new(exe);
         cmd.arg("-config").arg(&path).arg("supervise");
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            // Closing the terminal that opened the UI must not send a
+            // console close event to the background supervisor and daemon.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Err(e) = cmd.spawn() {
             return Err(Error::Msg(format!("start the daemon: {e}")));
         }
         for _ in 0..25 {
             std::thread::sleep(Duration::from_millis(200));
-            if support::panel_api(&path, "").is_some() {
+            if support::panel_ping(&path).is_some() {
                 break;
             }
         }
@@ -276,6 +289,12 @@ fn run_daemon(cfg_path: &str, args: &[String]) -> Result<()> {
     let logg = support::logger_for(&path);
     let _lock = match support::singleinstance_acquire(&path)? {
         Some(lock) => lock,
+        // Only the redundant supervisor should stand down. A direct
+        // 'daemon' invocation still reports a CLI error to its caller.
+        None if support::has_flag(args, "--supervised") => {
+            logg("another daemon is already running for this configuration; exiting without retry");
+            return Ok(());
+        }
         None => {
             return Err(Error::Msg(
                 "another daemon is already running; exiting".to_string(),
@@ -333,21 +352,33 @@ fn run_supervise(cfg_path: &str) -> Result<()> {
     loop {
         let started = Instant::now();
         let mut cmd = Command::new(&exe);
-        cmd.arg("-config").arg(&path).arg("daemon");
+        cmd.arg("-config")
+            .arg(&path)
+            .args(["daemon", "--supervised"]);
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         match cmd.spawn() {
             Err(e) => logg(&format!("supervise: cannot start the daemon: {e}")),
             Ok(mut child) => {
+                logg(&format!(
+                    "supervise: pid {} started daemon pid {}",
+                    std::process::id(),
+                    child.id()
+                ));
                 let mut asked = false;
                 let mut killed = false;
                 let mut deadline: Option<Instant> = None;
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
+                            logg(&format!(
+                                "supervise: daemon pid {} exited after {}s ({status})",
+                                child.id(),
+                                started.elapsed().as_secs()
+                            ));
                             if status.success() || asked {
                                 return Ok(());
                             }
-                            logg("supervise: the daemon died without ending its session; the gateway will time it out");
+                            logg("supervise: unexpected daemon exit");
                             logg(&format!(
                                 "supervise: restarting in {}",
                                 duration_string(delay)
@@ -410,6 +441,17 @@ fn duration_string(d: Duration) -> String {
 
 fn run_status(cfg_path: &str, args: &[String]) -> Result<()> {
     let path = state_path(cfg_path);
+    if support::has_flag(args, "--check-panel") {
+        let ping = support::panel_ping(&path)
+            .ok_or_else(|| Error::msg("the control panel did not answer"))?;
+        if ping["ok"] != true || ping["version"] != VERSION || ping["build"] != BUILD_STAMP {
+            return Err(Error::msg(
+                "the expected control panel build is not running",
+            ));
+        }
+        println!("control panel ready (pid {})", ping["pid"]);
+        return Ok(());
+    }
     let only = support::arg_value(args, "--instance");
     if let Some(v) = support::panel_api(&path, "") {
         support::print_panel_status(&v, &only);
@@ -894,28 +936,38 @@ fn doctor(c: &Config, id: &str) {
         c.check_interval_sec
     );
 
-    let ni = netif::get();
-    match &ni {
-        Err(e) => println!("[fail] interface: {e}"),
-        Ok(ni) => println!(
-            "[ ok ] interface {} ip={} mac={} gw={}",
-            ni.interface, ni.ipv4, ni.mac, ni.gateway
-        ),
-    }
-
-    let online = portal::online_with(&c.probe_urls);
+    let ni = match support::campus_link(c) {
+        Ok(ni) => ni,
+        Err(e) => {
+            println!("[fail] interface: {e}");
+            return;
+        }
+    };
+    println!(
+        "[ ok ] interface {} ip={} mac={} gw={}",
+        ni.interface, ni.ipv4, ni.mac, ni.gateway
+    );
+    let uplink = portal::Uplink::from(&ni);
+    let online = uplink.online(&c.probe_urls);
     if online {
         println!("[ ok ] internet reachable (already authenticated)");
     } else {
         println!("[info] internet not reachable (the portal is expected to be in the way)");
     }
 
-    let local_ip = match &ni {
-        Ok(ni) if c.wlanuserip.is_empty() => ni.ipv4.clone(),
-        _ => c.wlanuserip.clone(),
+    let local_ip = if c.wlanuserip.is_empty() {
+        &ni.ipv4
+    } else {
+        &c.wlanuserip
     };
     let started = Instant::now();
-    match portal::discover_portal(&local_ip, &c.wlanacip, &c.portal_url, &c.cdc_server) {
+    match uplink.discover_portal(
+        local_ip,
+        &c.wlanacip,
+        &c.portal_url,
+        &c.cdc_server,
+        &c.probe_urls,
+    ) {
         Err(e) => {
             println!("[fail] portal discovery: {e}");
             println!();
@@ -938,10 +990,11 @@ fn doctor(c: &Config, id: &str) {
             if !p.cdc_server.trim().is_empty() {
                 println!(
                     "{} cdc server {} reachable over tcp",
-                    mark(portal::campus::reachable(
-                        &p.cdc_server,
-                        Duration::from_secs(3)
-                    )),
+                    mark(
+                        uplink
+                            .tcp_probe(&p.cdc_server, Duration::from_secs(3))
+                            .is_ok()
+                    ),
                     p.cdc_server
                 );
             }

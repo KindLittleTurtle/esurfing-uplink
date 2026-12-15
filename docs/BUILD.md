@@ -189,7 +189,7 @@ pub const VERSION: &str = "2.2.24";
 | 内容 | 说明 |
 | --- | --- |
 | `esurfing-uplink` / `esurfing-uplink.exe` | 该目标的二进制 |
-| `install.cmd`、`upgrade.cmd`、`uninstall.cmd`、`esurfing-uplink-launch.vbs`、`_shortcut.vbs` | 仅 Windows 包 |
+| `install.cmd`、`upgrade.cmd`、`uninstall.cmd`、`esurfing-uplink-launch.vbs`、`_shortcut.vbs`、`_task-settings.vbs` | 仅 Windows 包 |
 | `install-linux.sh`、`uninstall-linux.sh` | 仅 Linux 包 |
 | `esurfing-uplink.plist` | 仅 macOS 包（launchd） |
 | `esurfing-uplink.rc` | 仅 FreeBSD 包（rc.d） |
@@ -228,10 +228,11 @@ PY
 | 脚本 | 用途 | 常用参数 |
 | --- | --- | --- |
 | `install.cmd` | 安装 | 不带参数：装到当前用户的 `%LOCALAPPDATA%`，加开机启动快捷方式；`/system`：装到 `%ProgramFiles%` 并注册 SYSTEM 计划任务；`/quiet`：不交互；`/no-start`：装完不启动 |
-| `upgrade.cmd` | 原地升级 | `/dry-run`：只报告会做什么 |
+| `upgrade.cmd` | 原地升级，自动重启前先检查任务是否允许启动，重启后验证面板构建版本 | `/dry-run` 仅预览，`/no-start` 停止并升级后留给用户手动启动 |
 | `uninstall.cmd` | 卸载 | `/dry-run`、`/purge`（连配置和日志一起删）、`/yes`（跳过确认） |
-| `esurfing-uplink-launch.vbs` | 无窗口启动，SYSTEM 计划任务和开机快捷方式都指向它 | — |
+| `esurfing-uplink-launch.vbs` | 当前用户的启动快捷方式通过它无窗口启动，SYSTEM 任务直接运行 `supervise` | — |
 | `_shortcut.vbs` | 生成 `.lnk` 快捷方式，由 `install.cmd` 调用 | — |
+| `_task-settings.vbs` | 配置整机任务的电池、时限和失败重试策略，安装和升级时调用 | `/apply` 更新现有任务，`/check-start` 只读检查能否启动，`/test` 在内存中验证示例任务 |
 
 脚本认这些环境变量，自动化部署时可以预置：
 
