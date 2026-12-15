@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "esurfing-uplink"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64",
  "esurfing-uplink-core",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "esurfing-uplink-core"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "aes",
  "base64",

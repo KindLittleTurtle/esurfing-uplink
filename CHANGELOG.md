@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6
+
+- Bind portal authentication and connectivity checks to the configured uplink interface on Linux.
+- Improve recovery after a failed gateway session and retain intentionally disabled Windows tasks across upgrades.
+- Add GitHub Actions packages for supported platforms including a static OpenWrt x86_64 build.
+
 ## 1.0.5
 
 - **Linux reports the negotiated link speed in the same unit as Windows.** The
