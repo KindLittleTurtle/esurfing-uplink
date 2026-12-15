@@ -67,14 +67,13 @@ jobs:
           fi
           sha256sum -c SHA256SUMS.txt
           test -f "esurfing-uplink-$version-openwrt-amd64.tar.gz"
+          mkdir -p "$OLDPWD/dist"
+          cp -- *.zip *.tar.gz SHA256SUMS.txt "$OLDPWD/dist/"
       - name: Upload packages and checksums
         uses: actions/upload-artifact@v4
         with:
           name: esurfing-uplink-multiplatform
-          path: |
-            ../esurfing-uplink-*/*.zip
-            ../esurfing-uplink-*/*.tar.gz
-            ../esurfing-uplink-*/SHA256SUMS.txt
+          path: dist/
           if-no-files-found: error
       - name: Upload build logs on failure
         if: failure()
